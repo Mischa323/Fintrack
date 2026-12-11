@@ -126,8 +126,51 @@ model Settings {
   anthropicApiKey    String?
   odysseusBaseUrl    String?
   odysseusApiKey     String?
+  // Email → invoice automation (Microsoft Graph)
+  mailEnabled             Boolean   @default(false)
+  mailProvider            String    @default("msgraph")
+  mailAutoScan            Boolean   @default(true)
+  mailScanIntervalMinutes Int       @default(60)
+  mailLookbackDays        Int       @default(30)
+  mailFolder              String    @default("inbox")
+  msGraphTenant           String?
+  msGraphClientId         String?
+  msGraphClientSecret     String?
+  msGraphRedirectUri      String?
+  msGraphRefreshToken     String?
+  mailLastScanAt          DateTime?
+  mailLastScanStatus      String?
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
+}
+
+// A candidate invoice pulled from email, awaiting matching/review.
+model PendingInvoice {
+  id            String    @id @default(cuid())
+  source        String    @default("email")
+  externalId    String?   @unique // "<messageId>:<attachmentId>" for de-duplication
+  emailSubject  String?
+  emailFrom     String?
+  emailDate     DateTime?
+  filename      String
+  mimeType      String
+  size          Int
+  storagePath   String
+  // Fields extracted by the AI provider
+  vendor        String?
+  amount        Decimal?
+  currency      String?
+  invoiceDate   DateTime?
+  invoiceNumber String?
+  rawExtract    String?   // raw JSON returned by the model
+  // Review state
+  status        String    @default("pending") // pending | linked | expense_created | dismissed
+  matchedTxnId  String?
+  attachmentId  String?   // the Attachment created once linked
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([status])
 }
 
 model BackupConfig {

@@ -1,10 +1,13 @@
-import { Outlet, NavLink, useNavigate } from "react-router-dom";
+import { useState, useEffect } from "react";
+import { Outlet, NavLink, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import { invoices as invoicesApi } from "../api/client";
 
 const NAV = [
   { to: "/dashboard", icon: "◈", label: "Dashboard" },
   { to: "/accounts", icon: "🏦", label: "Accounts" },
   { to: "/transactions", icon: "↕", label: "Transactions" },
+  { to: "/invoices", icon: "🧾", label: "Invoices", badgeKey: "invoices" },
   { to: "/goals", icon: "◎", label: "Goals" },
   { to: "/categories", icon: "⊞", label: "Categories" },
   { to: "/recurring", icon: "⟳", label: "Recurring" },
@@ -14,6 +17,17 @@ const NAV = [
 export default function Layout() {
   const { logout } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [invoiceCount, setInvoiceCount] = useState(0);
+
+  // Pending-invoice badge: refresh on mount, on navigation, and every 60s.
+  useEffect(() => {
+    let active = true;
+    const refresh = () => invoicesApi.count().then((d) => { if (active) setInvoiceCount(d.pending || 0); }).catch(() => {});
+    refresh();
+    const id = setInterval(refresh, 60000);
+    return () => { active = false; clearInterval(id); };
+  }, [location.pathname]);
 
   function handleLogout() {
     logout();
@@ -51,7 +65,12 @@ export default function Layout() {
             className={({ isActive }) => `nav-item${isActive ? " active" : ""}`}
           >
             <span style={{ fontSize: 16 }}>{n.icon}</span>
-            {n.label}
+            <span style={{ flex: 1 }}>{n.label}</span>
+            {n.badgeKey === "invoices" && invoiceCount > 0 && (
+              <span style={{ fontSize: 11, fontWeight: 700, minWidth: 18, height: 18, padding: "0 5px", borderRadius: 999, background: "rgba(251,191,36,0.9)", color: "#1a1a2e", display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
+                {invoiceCount}
+              </span>
+            )}
           </NavLink>
         ))}
 

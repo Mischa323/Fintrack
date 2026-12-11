@@ -49,6 +49,23 @@ export const attachments = {
   retag: (transactionId) => api.post(`/transactions/${transactionId}/attachments/retag`).then((r) => r.data),
 };
 
+export const invoices = {
+  list: (status = "pending") => api.get("/invoices", { params: { status } }).then((r) => r.data),
+  count: () => api.get("/invoices/count").then((r) => r.data),
+  scan: () => api.post("/invoices/scan").then((r) => r.data),
+  matches: (id) => api.get(`/invoices/${id}/matches`).then((r) => r.data),
+  blob: (id) => api.get(`/invoices/${id}/file`, { responseType: "blob" }).then((r) => r.data),
+  link: (id, transactionId) => api.post(`/invoices/${id}/link`, { transactionId }).then((r) => r.data),
+  createExpense: (id, data) => api.post(`/invoices/${id}/expense`, data).then((r) => r.data),
+  dismiss: (id) => api.delete(`/invoices/${id}`),
+};
+
+export const integrations = {
+  mailStatus: () => api.get("/integrations/mail/status").then((r) => r.data),
+  mailConnect: () => api.get("/integrations/mail/connect").then((r) => r.data),
+  mailDisconnect: () => api.post("/integrations/mail/disconnect").then((r) => r.data),
+};
+
 export const categories = {
   list: () => api.get("/categories").then((r) => r.data),
   create: (data) => api.post("/categories", data).then((r) => r.data),

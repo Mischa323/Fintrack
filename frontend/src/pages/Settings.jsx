@@ -1,8 +1,9 @@
 import { useState, useEffect } from "react";
+import { useSearchParams } from "react-router-dom";
 import GlassCard from "../components/GlassCard";
 import api from "../api/client";
 import { useAuth } from "../context/AuthContext";
-import { users as usersApi, backup as backupApi } from "../api/client";
+import { users as usersApi, backup as backupApi, integrations as integrationsApi, invoices as invoicesApi } from "../api/client";
 import { useTheme, THEMES } from "../context/ThemeContext";
 
 // ── Help system ───────────────────────────────────────────────
@@ -20,6 +21,20 @@ const GUIDES = {
       { step: "Enable and save", detail: 'Paste the secret, check "Enable Microsoft SSO", and click Save.' },
     ],
     note: "If users get an error, double-check that the redirect URI in Azure matches the one shown in FinTrack exactly.",
+  },
+  msGraphMail: {
+    title: "Connect your mailbox (Microsoft 365)",
+    intro: "Lets FinTrack read invoice attachments from your Outlook / Microsoft 365 mailbox. You register one app in Azure and sign in once.",
+    steps: [
+      { step: "Open the Azure Portal", detail: "Go to portal.azure.com → App registrations → New registration. Name it e.g. \"FinTrack Mail\"." },
+      { step: "Choose account types", detail: "Pick \"Accounts in this organizational directory only\" for a work account, or add personal accounts if you use a personal Outlook. Use the matching Tenant ID below (or leave it as 'common')." },
+      { step: "Add the redirect URI", detail: "Under Platform configurations choose Web and paste the Redirect URI shown in FinTrack (above the form). It must match exactly." },
+      { step: "Copy the Client ID", detail: "From Overview, copy the Application (client) ID into FinTrack." },
+      { step: "Create a client secret", detail: "Certificates & secrets → New client secret → copy the Value immediately (shown once) into FinTrack." },
+      { step: "Add the mail permission", detail: "API permissions → Add a permission → Microsoft Graph → Delegated permissions → Mail.Read. (offline_access is requested automatically so FinTrack can refresh access.)" },
+      { step: "Save, then Connect", detail: "Fill in the fields, click Save, then click \"Connect mailbox\" and sign in with your Microsoft account to grant access." },
+    ],
+    note: "FinTrack only requests Mail.Read (read-only). You can revoke access any time by clicking Disconnect, or in your Microsoft account's app permissions.",
   },
   googleSso: {
     title: "Set up Google Sign-In",
@@ -836,6 +851,168 @@ function AiConfig() {
   );
 }
 
+// ── Mail → invoice automation (Microsoft Graph) ──────────────
+function MailConfig() {
+  const [cfg, setCfg] = useState({
+    mailEnabled: false, mailAutoScan: true, mailScanIntervalMinutes: 60, mailLookbackDays: 30, mailFolder: "inbox",
+    msGraphTenant: "common", msGraphClientId: "", msGraphClientSecret: "", hasMsGraphClientSecret: false,
+    msGraphRedirectUri: "", mailConnected: false, mailLastScanAt: null, mailLastScanStatus: null,
+  });
+  const [loaded, setLoaded] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const [scanning, setScanning] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const suggestedRedirect = `${window.location.protocol}//${window.location.hostname}:3001/integrations/mail/callback`;
+
+  function load() {
+    api.get("/config").then(res => {
+      const d = res.data;
+      setCfg(c => ({
+        ...c,
+        mailEnabled: d.mailEnabled ?? false,
+        mailAutoScan: d.mailAutoScan ?? true,
+        mailScanIntervalMinutes: d.mailScanIntervalMinutes ?? 60,
+        mailLookbackDays: d.mailLookbackDays ?? 30,
+        mailFolder: d.mailFolder ?? "inbox",
+        msGraphTenant: d.msGraphTenant || "common",
+        msGraphClientId: d.msGraphClientId ?? "",
+        msGraphClientSecret: "",
+        hasMsGraphClientSecret: d.hasMsGraphClientSecret ?? false,
+        msGraphRedirectUri: d.msGraphRedirectUri || suggestedRedirect,
+        mailConnected: d.mailConnected ?? false,
+        mailLastScanAt: d.mailLastScanAt ?? null,
+        mailLastScanStatus: d.mailLastScanStatus ?? null,
+      }));
+      setLoaded(true);
+    });
+  }
+  useEffect(() => { load(); /* eslint-disable-next-line */ }, []);
+
+  // Feedback after returning from the Microsoft OAuth flow.
+  useEffect(() => {
+    const m = searchParams.get("mail");
+    if (m === "connected") { setMsg({ type: "success", text: "Mailbox connected successfully." }); }
+    else if (m === "error") { setMsg({ type: "error", text: "Could not connect the mailbox. Check the Client ID, secret and redirect URI, then try again." }); }
+    if (m) { const sp = new URLSearchParams(searchParams); sp.delete("mail"); setSearchParams(sp, { replace: true }); }
+    // eslint-disable-next-line
+  }, []);
+
+  const set = (patch) => setCfg(c => ({ ...c, ...patch }));
+
+  async function handleSubmit(e) {
+    e.preventDefault(); setMsg(null);
+    try {
+      await api.put("/config", {
+        mailEnabled: cfg.mailEnabled,
+        mailAutoScan: cfg.mailAutoScan,
+        mailScanIntervalMinutes: Number(cfg.mailScanIntervalMinutes),
+        mailLookbackDays: Number(cfg.mailLookbackDays),
+        mailFolder: cfg.mailFolder || undefined,
+        msGraphTenant: cfg.msGraphTenant || undefined,
+        msGraphClientId: cfg.msGraphClientId || undefined,
+        msGraphClientSecret: cfg.msGraphClientSecret || undefined,
+        msGraphRedirectUri: cfg.msGraphRedirectUri || undefined,
+      });
+      setMsg({ type: "success", text: "Mail settings saved" });
+      setCfg(c => ({ ...c, msGraphClientSecret: "", hasMsGraphClientSecret: c.hasMsGraphClientSecret || !!c.msGraphClientSecret }));
+    } catch (err) { setMsg({ type: "error", text: err.response?.data?.error || "Failed to save" }); }
+  }
+
+  async function connect() {
+    setMsg(null);
+    try {
+      const { authorizeUrl } = await integrationsApi.mailConnect();
+      window.location.href = authorizeUrl;
+    } catch (err) {
+      setMsg({ type: "error", text: err.response?.data?.error || "Save your Client ID, secret and redirect URI first." });
+    }
+  }
+
+  async function disconnect() {
+    if (!confirm("Disconnect the mailbox? FinTrack will stop scanning for invoices.")) return;
+    try { await integrationsApi.mailDisconnect(); setMsg({ type: "success", text: "Mailbox disconnected" }); load(); }
+    catch (err) { setMsg({ type: "error", text: err.response?.data?.error || "Failed to disconnect" }); }
+  }
+
+  async function scanNow() {
+    setScanning(true); setMsg(null);
+    try {
+      const s = await invoicesApi.scan();
+      if (s.skipped) setMsg({ type: "success", text: s.reason || "A scan is already running" });
+      else setMsg({ type: "success", text: `Scan done — ${s.created} new, ${s.autoLinked} auto-linked, ${s.pending} to review.` });
+      load();
+    } catch (err) { setMsg({ type: "error", text: err.response?.data?.error || "Scan failed" }); }
+    finally { setScanning(false); }
+  }
+
+  if (!loaded) return <p style={{ color: "rgba(255,255,255,0.4)", fontSize: 14 }}>Loading…</p>;
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <p style={{ color: "rgba(255,255,255,0.5)", fontSize: 14, margin: "0 0 16px" }}>
+        Connect your Microsoft 365 mailbox so FinTrack can pull invoice attachments, read them with your AI model,
+        match them to payments, and queue the rest for review on the <strong>Invoices</strong> page.
+      </p>
+      <Alert type={msg?.type} message={msg?.text} />
+
+      {/* Connection status */}
+      <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 14px", borderRadius: 10, marginBottom: 20,
+        background: cfg.mailConnected ? "rgba(34,197,94,0.1)" : "rgba(255,255,255,0.04)",
+        border: `1px solid ${cfg.mailConnected ? "rgba(34,197,94,0.3)" : "rgba(255,255,255,0.1)"}` }}>
+        <span style={{ fontSize: 18 }}>{cfg.mailConnected ? "✓" : "○"}</span>
+        <div style={{ flex: 1 }}>
+          <div style={{ fontSize: 14, fontWeight: 600, color: cfg.mailConnected ? "#86efac" : "rgba(255,255,255,0.7)" }}>
+            {cfg.mailConnected ? "Mailbox connected" : "Mailbox not connected"}
+          </div>
+          {cfg.mailLastScanAt && (
+            <div style={{ fontSize: 12, color: "rgba(255,255,255,0.4)", marginTop: 2 }}>
+              Last scan: {new Date(cfg.mailLastScanAt).toLocaleString()}{cfg.mailLastScanStatus ? ` — ${cfg.mailLastScanStatus}` : ""}
+            </div>
+          )}
+        </div>
+        {cfg.mailConnected ? (
+          <>
+            <button type="button" className="glass-btn glass-btn-ghost" style={{ padding: "6px 14px", fontSize: 13 }} onClick={scanNow} disabled={scanning}>{scanning ? "Scanning…" : "Scan now"}</button>
+            <button type="button" className="glass-btn glass-btn-danger" style={{ padding: "6px 14px", fontSize: 13 }} onClick={disconnect}>Disconnect</button>
+          </>
+        ) : (
+          <button type="button" className="glass-btn glass-btn-primary" style={{ padding: "6px 14px", fontSize: 13 }} onClick={connect}>Connect mailbox</button>
+        )}
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+        <Field label="Tenant ID (or 'common')"><input className="glass-input" style={inp} value={cfg.msGraphTenant} onChange={e => set({ msGraphTenant: e.target.value })} placeholder="common" /></Field>
+        <Field label="Client ID"><input className="glass-input" style={inp} value={cfg.msGraphClientId} onChange={e => set({ msGraphClientId: e.target.value })} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" /></Field>
+      </div>
+      <Field label={`Client secret${cfg.hasMsGraphClientSecret ? " (leave blank to keep current)" : ""}`}>
+        <input className="glass-input" style={inp} type="password" value={cfg.msGraphClientSecret} onChange={e => set({ msGraphClientSecret: e.target.value })} placeholder={cfg.hasMsGraphClientSecret ? "••••••••" : "Paste client secret…"} />
+      </Field>
+      <Field label="Redirect URI — paste this exact value into your Azure app registration too">
+        <input className="glass-input" style={inp} value={cfg.msGraphRedirectUri} onChange={e => set({ msGraphRedirectUri: e.target.value })} placeholder={suggestedRedirect} />
+      </Field>
+
+      <Divider />
+      <div style={{ fontSize: 14, fontWeight: 600, color: "rgba(255,255,255,0.7)", marginBottom: 14 }}>Scanning</div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 14 }}>
+        <Field label="Mail folder"><input className="glass-input" style={inp} value={cfg.mailFolder} onChange={e => set({ mailFolder: e.target.value })} placeholder="inbox" /></Field>
+        <Field label="Scan every (minutes)"><input className="glass-input" style={inp} type="number" min="5" max="1440" value={cfg.mailScanIntervalMinutes} onChange={e => set({ mailScanIntervalMinutes: e.target.value })} /></Field>
+        <Field label="Look back (days)"><input className="glass-input" style={inp} type="number" min="1" max="365" value={cfg.mailLookbackDays} onChange={e => set({ mailLookbackDays: e.target.value })} /></Field>
+      </div>
+      <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 14, color: "rgba(255,255,255,0.8)", marginBottom: 12 }}>
+        <input type="checkbox" checked={cfg.mailAutoScan} onChange={e => set({ mailAutoScan: e.target.checked })} style={{ accentColor: "#818cf8", width: 16, height: 16 }} />
+        Scan automatically in the background
+      </label>
+      <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 14, color: "rgba(255,255,255,0.8)", marginBottom: 20 }}>
+        <input type="checkbox" checked={cfg.mailEnabled} onChange={e => set({ mailEnabled: e.target.checked })} style={{ accentColor: "#818cf8", width: 16, height: 16 }} />
+        Enable email → invoice automation
+      </label>
+
+      <button type="submit" className="glass-btn glass-btn-primary" style={{ padding: "9px 20px" }}>Save mail settings</button>
+    </form>
+  );
+}
+
 // ── Main Settings page ───────────────────────────────────────
 const NAV_TABS = [
   { id: "appearance", label: "Appearance", icon: "🎨" },
@@ -844,13 +1021,15 @@ const NAV_TABS = [
   { id: "server",     label: "Server",     icon: "⚙",  adminOnly: true },
   { id: "sso",        label: "SSO",        icon: "🔑", adminOnly: true },
   { id: "ai",         label: "AI",         icon: "🤖", adminOnly: true },
+  { id: "mail",       label: "Mail",       icon: "📬", adminOnly: true },
   { id: "backups",    label: "Backups",    icon: "💾", adminOnly: true },
 ];
 
 export default function Settings() {
   const { user, logout } = useAuth();
   const isAdmin = user?.role === "admin";
-  const [activeTab, setActiveTab] = useState("appearance");
+  const [searchParams] = useSearchParams();
+  const [activeTab, setActiveTab] = useState(searchParams.get("tab") || "appearance");
   const [twoFactorEnabled, setTwoFactorEnabled] = useState(false);
 
   useEffect(() => {
@@ -948,6 +1127,13 @@ export default function Settings() {
           <>
             <SectionTitle>AI receipt tagging</SectionTitle>
             <AiConfig />
+          </>
+        )}
+
+        {isAdmin && activeTab === "mail" && (
+          <>
+            <SectionTitle help={GUIDES.msGraphMail}>Email → invoice automation</SectionTitle>
+            <MailConfig />
           </>
         )}
 

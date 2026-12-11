@@ -7,6 +7,7 @@ import Login from "./pages/Login";
 import Dashboard from "./pages/Dashboard";
 import Accounts from "./pages/Accounts";
 import Transactions from "./pages/Transactions";
+import Invoices from "./pages/Invoices";
 import Categories from "./pages/Categories";
 import Recurring from "./pages/Recurring";
 import Import from "./pages/Import";
@@ -32,6 +33,7 @@ export default function App() {
             <Route path="dashboard" element={<Dashboard />} />
             <Route path="accounts" element={<Accounts />} />
             <Route path="transactions" element={<Transactions />} />
+            <Route path="invoices" element={<Invoices />} />
             <Route path="categories" element={<Categories />} />
             <Route path="goals" element={<Goals />} />
             <Route path="recurring" element={<Recurring />} />

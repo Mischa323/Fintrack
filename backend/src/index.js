@@ -11,6 +11,8 @@ const configRouter = require("./routes/config");
 const accountsRouter = require("./routes/accounts");
 const transactionsRouter = require("./routes/transactions");
 const attachmentsRouter = require("./routes/attachments");
+const invoicesRouter = require("./routes/invoices");
+const { router: integrationsRouter, publicRouter: integrationsPublicRouter } = require("./routes/integrations");
 const categoriesRouter = require("./routes/categories");
 const recurringRouter = require("./routes/recurring");
 const importRouter = require("./routes/import");
@@ -19,6 +21,7 @@ const goalsRouter = require("./routes/goals");
 const backupRouter = require("./routes/backup");
 const { processRecurring } = require("./services/recurringService");
 const { runBackup } = require("./services/backupService");
+const { maybeScheduledScan } = require("./services/mailScan");
 const { errorHandler } = require("./middleware/errorHandler");
 const authMiddleware = require("./middleware/auth");
 const { requireAdmin } = require("./middleware/auth");
@@ -32,6 +35,8 @@ app.use(cookieParser());
 
 // Auth routes are public
 app.use("/auth", authRouter);
+// Mail OAuth callback is a top-level browser redirect with no JWT — must stay public.
+app.use("/integrations", integrationsPublicRouter);
 
 // All other routes require a valid JWT
 app.use(authMiddleware);
@@ -40,6 +45,8 @@ app.use("/config", configRouter);
 app.use("/accounts", accountsRouter);
 app.use("/transactions", transactionsRouter);
 app.use(attachmentsRouter); // /transactions/:id/attachments, /attachments/:id
+app.use("/invoices", invoicesRouter);
+app.use("/integrations", integrationsRouter);
 app.use("/categories", categoriesRouter);
 app.use("/recurring", recurringRouter);
 app.use("/import", importRouter);
@@ -57,6 +64,11 @@ cron.schedule("0 0 * * *", () => {
 
 cron.schedule("0 2 * * *", () => {
   runBackup().catch(console.error);
+});
+
+// Check every 5 minutes whether an automatic mailbox scan is due (interval enforced internally).
+cron.schedule("*/5 * * * *", () => {
+  maybeScheduledScan().catch(console.error);
 });
 
 app.listen(PORT, () => {
