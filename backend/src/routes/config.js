@@ -40,6 +40,21 @@ router.get("/", async (req, res) => {
     googleOidcEnabled: s.googleOidcEnabled,
     googleClientId: s.googleClientId ?? "",
     hasGoogleClientSecret: !!s.googleClientSecret,
+    // Mailbox → receipts (Microsoft 365). Secrets and the refresh token are
+    // never returned — only whether they are set.
+    mailEnabled: s.mailEnabled === true,
+    mailProvider: s.mailProvider || "msgraph",
+    mailAutoScan: s.mailAutoScan !== false,
+    mailScanIntervalMinutes: s.mailScanIntervalMinutes ?? 60,
+    mailLookbackDays: s.mailLookbackDays ?? 30,
+    mailFolder: s.mailFolder || "inbox",
+    msGraphTenant: s.msGraphTenant ?? "",
+    msGraphClientId: s.msGraphClientId ?? "",
+    msGraphRedirectUri: s.msGraphRedirectUri ?? "",
+    hasMsGraphClientSecret: !!s.msGraphClientSecret,
+    mailConnected: !!s.msGraphRefreshToken,
+    mailLastScanAt: s.mailLastScanAt || null,
+    mailLastScanStatus: s.mailLastScanStatus || null,
   });
 });
 
@@ -50,6 +65,8 @@ router.put("/", async (req, res) => {
     oidcEnabled, oidcTenantId, oidcClientId, oidcClientSecret,
     googleOidcEnabled, googleClientId, googleClientSecret,
     loginBlockEnabled, loginMaxAttempts, loginBlockMinutes,
+    mailEnabled, mailAutoScan, mailScanIntervalMinutes, mailLookbackDays, mailFolder,
+    msGraphTenant, msGraphClientId, msGraphClientSecret, msGraphRedirectUri,
   } = req.body;
   const data = {};
   if (loginBlockEnabled !== undefined) data.loginBlockEnabled = Boolean(loginBlockEnabled);
@@ -71,6 +88,17 @@ router.put("/", async (req, res) => {
   if (googleOidcEnabled !== undefined) data.googleOidcEnabled = Boolean(googleOidcEnabled);
   if (googleClientId !== undefined) data.googleClientId = googleClientId || null;
   if (googleClientSecret !== undefined) data.googleClientSecret = googleClientSecret || null;
+  if (mailEnabled !== undefined) data.mailEnabled = Boolean(mailEnabled);
+  if (mailAutoScan !== undefined) data.mailAutoScan = Boolean(mailAutoScan);
+  if (mailScanIntervalMinutes !== undefined) data.mailScanIntervalMinutes = Math.min(1440, Math.max(5, parseInt(mailScanIntervalMinutes) || 60));
+  if (mailLookbackDays !== undefined) data.mailLookbackDays = Math.min(365, Math.max(1, parseInt(mailLookbackDays) || 30));
+  if (mailFolder !== undefined) data.mailFolder = String(mailFolder).trim() || "inbox";
+  if (msGraphTenant !== undefined) data.msGraphTenant = msGraphTenant || null;
+  if (msGraphClientId !== undefined) data.msGraphClientId = msGraphClientId || null;
+  if (msGraphRedirectUri !== undefined) data.msGraphRedirectUri = msGraphRedirectUri || null;
+  // Only overwrite the stored secret when a non-empty value is sent, so a blank
+  // field in the form does not wipe it.
+  if (msGraphClientSecret !== undefined && msGraphClientSecret !== "") data.msGraphClientSecret = msGraphClientSecret;
 
   await prisma.settings.update({ where: { id: "singleton" }, data });
   res.json({ ok: true, note: "Port and JWT secret changes take effect after restart" });

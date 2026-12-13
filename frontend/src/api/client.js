@@ -211,6 +211,13 @@ export const config = {
   update: (data) => api.put("/config", data).then((r) => r.data),
 };
 
+export const integrations = {
+  mailStatus: () => api.get("/integrations/mail/status").then((r) => r.data),
+  mailConnect: () => api.get("/integrations/mail/connect").then((r) => r.data),
+  mailDisconnect: () => api.post("/integrations/mail/disconnect").then((r) => r.data),
+  mailScan: () => api.post("/integrations/mail/scan").then((r) => r.data),
+};
+
 export const version = {
   get: () => api.get("/version").then((r) => r.data),
   check: () => api.get("/version/check").then((r) => r.data),

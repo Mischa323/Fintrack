@@ -22,10 +22,12 @@ const holdingsRouter = require("./routes/holdings");
 const aiRouter = require("./routes/ai");
 const receiptsRouter = require("./routes/receipts");
 const diagnosticsRouter = require("./routes/diagnostics");
+const { publicRouter: integrationsPublicRouter, authedRouter: integrationsAuthedRouter } = require("./routes/integrations");
 const { processRecurring } = require("./services/recurringService");
 const { runBackup } = require("./services/backupService");
 const { initJwtSecret } = require("./services/jwtSecret");
 const { refreshHoldings } = require("./services/quotes");
+const { maybeScheduledScan } = require("./services/mailScan");
 const { errorHandler } = require("./middleware/errorHandler");
 const authMiddleware = require("./middleware/auth");
 const { requireAdmin } = require("./middleware/auth");
@@ -44,6 +46,11 @@ app.use("/auth", authRouter);
 // diagnostics key), so they sit before the global JWT middleware.
 app.use("/diagnostics", diagnosticsRouter);
 
+// The Microsoft 365 OAuth callback is hit by the browser straight from Microsoft
+// with no JWT, so it is mounted before the auth middleware. Its own CSRF state
+// protects it; the rest of /integrations is authed below.
+app.use("/integrations", integrationsPublicRouter);
+
 // All other routes require a valid JWT
 app.use(authMiddleware);
 app.use("/users", requireAdmin, usersRouter);
@@ -61,6 +68,7 @@ app.use("/version", versionRouter);
 app.use("/holdings", holdingsRouter);
 app.use("/ai", aiRouter);
 app.use("/receipts", receiptsRouter);
+app.use("/integrations", integrationsAuthedRouter);
 
 app.get("/health", (_, res) => res.json({ status: "ok" }));
 
@@ -77,6 +85,13 @@ cron.schedule("30 6 * * 1-5", () => {
 
 cron.schedule("0 2 * * *", () => {
   runBackup().catch(console.error);
+});
+
+// Pull new invoice/receipt attachments from the connected mailbox. The tick is
+// frequent but cheap — maybeScheduledScan only acts when auto-scan is on and the
+// configured interval has elapsed.
+cron.schedule("*/5 * * * *", () => {
+  maybeScheduledScan().catch(console.error);
 });
 
 initJwtSecret()

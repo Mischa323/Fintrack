@@ -31,7 +31,8 @@ const upload = multer({
 router.get("/", async (req, res) => {
   const { status } = req.query;
   const receipts = await prisma.receipt.findMany({
-    where: status ? { status } : {},
+    // DISCARDED rows are tombstones of deleted email receipts, never shown
+    where: status ? { status } : { status: { not: "DISCARDED" } },
     orderBy: { createdAt: "desc" },
     include: {
       transaction: {
@@ -247,7 +248,20 @@ router.delete("/:id", async (req, res) => {
   const receipt = await prisma.receipt.findUnique({ where: { id: req.params.id } });
   if (!receipt) return res.status(404).json({ error: "Receipt not found" });
   try { fs.unlinkSync(path.join(RECEIPT_DIR, receipt.storedName)); } catch {}
-  await prisma.receipt.delete({ where: { id: receipt.id } });
+  if (receipt.source === "email" && receipt.externalId) {
+    // The mailbox scan looks back several days, so deleting the row would let the
+    // next scan pull the same attachment in again. Keep a hidden tombstone that
+    // holds only the de-dup key; the file and extracted values are gone.
+    await prisma.receipt.update({
+      where: { id: receipt.id },
+      data: {
+        status: "DISCARDED", transactionId: null,
+        merchant: null, amount: null, date: null, rawText: null, emailSubject: null,
+      },
+    });
+  } else {
+    await prisma.receipt.delete({ where: { id: receipt.id } });
+  }
   res.status(204).end();
 });
 

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { receipts as receiptsApi, accounts as accountsApi, categories as catsApi } from "../api/client";
+import { receipts as receiptsApi, accounts as accountsApi, categories as catsApi, integrations as integrationsApi } from "../api/client";
 import GlassCard from "../components/GlassCard";
 
 const fmt = (n) => new Intl.NumberFormat("nl-NL", { style: "currency", currency: "EUR" }).format(n);
@@ -107,7 +107,12 @@ function ReviewModal({ receipt, matches: initialMatches, accounts, categories, o
       <div className="glass-strong" style={{ width: 860, maxWidth: "96vw", maxHeight: "92vh", padding: 26, display: "flex", gap: 22 }}>
         {/* The image, so a misread value can be checked against the document */}
         <div style={{ flex: "0 0 300px", display: "flex", flexDirection: "column" }}>
-          <div style={{ fontSize: 12, color: "rgba(255,255,255,0.4)", marginBottom: 8 }}>{receipt.filename}</div>
+          <div style={{ fontSize: 12, color: "rgba(255,255,255,0.4)", marginBottom: receipt.source === "email" ? 2 : 8 }}>{receipt.filename}</div>
+          {receipt.source === "email" && (
+            <div style={{ fontSize: 12, color: "rgba(255,255,255,0.4)", marginBottom: 8 }} title={receipt.emailSubject || ""}>
+              📧 {receipt.emailFrom || "mail"}{receipt.emailSubject ? ` — ${receipt.emailSubject}` : ""}
+            </div>
+          )}
           <div style={{ flex: 1, overflow: "auto", borderRadius: 10, background: "rgba(0,0,0,0.25)", padding: 8 }}>
             {!imageUrl ? (
               <div style={{ padding: "40px 0", textAlign: "center", color: "rgba(255,255,255,0.3)", fontSize: 13 }}>Loading…</div>
@@ -301,6 +306,8 @@ export default function Receipts() {
   const [linking, setLinking] = useState(false);
   const [msg, setMsg] = useState(null);
   const [review, setReview] = useState(null);
+  const [mail, setMail] = useState(null);
+  const [scanning, setScanning] = useState(false);
   const fileRef = useRef();
 
   const load = () => receiptsApi.list().then(setItems);
@@ -309,7 +316,28 @@ export default function Receipts() {
     load();
     accountsApi.list().then(setAccounts);
     catsApi.list().then((c) => setCategories(c.flatMap((x) => [x, ...(x.children || [])])));
+    integrationsApi.mailStatus().then(setMail).catch(() => setMail(null));
   }, []);
+
+  // Pull new attachments from the connected mailbox now, rather than waiting
+  // for the scheduled scan.
+  const scanMail = async () => {
+    setScanning(true);
+    setMsg(null);
+    try {
+      const r = await integrationsApi.mailScan();
+      await load();
+      setMsg({
+        text: `Mailbox scanned: ${r.created} new document${r.created === 1 ? "" : "s"}, ${r.linked} linked automatically`
+          + (r.skipped ? `, ${r.skipped} already seen` : "")
+          + (r.failed ? ` — ${r.failed} could not be read${r.errors?.[0] ? ` (${r.errors[0]})` : ""}` : ""),
+      });
+    } catch (e) {
+      setMsg({ error: true, text: e.response?.data?.error || e.message });
+    } finally {
+      setScanning(false);
+    }
+  };
 
   const upload = async (files) => {
     if (!files?.length) return;
@@ -388,6 +416,23 @@ export default function Receipts() {
             Upload receipts, invoices or payslips and they are matched to the transactions they belong to
           </p>
         </div>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+        {mail?.connected && mail?.enabled ? (
+          <button
+            className="glass-btn glass-btn-ghost"
+            style={{ padding: "10px 18px", opacity: scanning ? 0.5 : 1 }}
+            onClick={scanMail}
+            disabled={scanning}
+            title={mail.lastScanAt ? `Last scan ${new Date(mail.lastScanAt).toLocaleString()}` : "Pull invoices and receipts from your mailbox"}
+          >
+            {scanning ? "Scanning mailbox…" : "📧 Scan mailbox"}
+          </button>
+        ) : mail && (
+          <a href="/settings?tab=mail" className="glass-btn glass-btn-ghost" style={{ padding: "10px 18px", textDecoration: "none" }}
+             title="Connect a Microsoft 365 mailbox to pull invoices automatically">
+            📧 Connect mailbox
+          </a>
+        )}
         {pendingCount > 0 && (
           <button
             className="glass-btn glass-btn-primary"
@@ -399,6 +444,7 @@ export default function Receipts() {
             {linking ? "Linking…" : `✓ Link ${pendingCount} strong match${pendingCount === 1 ? "" : "es"}`}
           </button>
         )}
+        </div>
       </div>
 
       {review && (
@@ -458,7 +504,12 @@ export default function Receipts() {
               return (
                 <tr key={r.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.04)" }}>
                   <td style={{ padding: "12px 16px", fontSize: 14 }}>
-                    <div style={{ fontWeight: 500 }}>{r.merchant || r.filename}</div>
+                    <div style={{ fontWeight: 500 }}>
+                      {r.source === "email" && (
+                        <span title={`From ${r.emailFrom || "mail"}${r.emailSubject ? ` — ${r.emailSubject}` : ""}`} style={{ marginRight: 6 }}>📧</span>
+                      )}
+                      {r.merchant || r.filename}
+                    </div>
                     {r.rawText && <div style={{ fontSize: 12, color: "rgba(255,255,255,0.35)" }}>{r.rawText.slice(0, 60)}</div>}
                   </td>
                   <td style={{ padding: "12px 16px", fontSize: 13, color: "rgba(255,255,255,0.5)", whiteSpace: "nowrap" }}>{fmtDate(r.date)}</td>

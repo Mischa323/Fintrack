@@ -2,7 +2,7 @@ import { useState, useEffect } from "react";
 import GlassCard from "../components/GlassCard";
 import api from "../api/client";
 import { useAuth } from "../context/AuthContext";
-import { users as usersApi, backup as backupApi, version as versionApi } from "../api/client";
+import { users as usersApi, backup as backupApi, version as versionApi, integrations as integrationsApi } from "../api/client";
 import { useTheme, THEMES } from "../context/ThemeContext";
 
 // ── Help system ───────────────────────────────────────────────
@@ -39,8 +39,8 @@ const GUIDES = {
     intro: "Copies the database file directly to a Windows network share or any mapped drive.",
     steps: [
       { step: "Create a shared folder", detail: "On your NAS or Windows PC, create a folder and share it over the network." },
-      { step: "Make the path accessible", detail: "FinTrack's server process must be able to reach the path." },
-      { step: "Enter the destination path", detail: "Paste the full path into FinTrack.", code: "\\\\192.168.1.5\\Backups\\FinTrack" },
+      { step: "Enter the destination path", detail: "Paste the full UNC path into FinTrack.", code: "\\\\192.168.1.5\\Backups\\FinTrack" },
+      { step: "Add a login", detail: "Enter the share's username and password (and a domain if your NAS uses one). This lets FinTrack connect to the share over the network — needed when it runs in a container with no mounted drive. Leave the login blank only if the share is already mounted on the server at that exact path." },
       { step: "Test it", detail: 'Enable the destination, save, and click "Run backup now".' },
     ],
     note: "Backups are timestamped files — old ones are not deleted automatically.",
@@ -104,6 +104,20 @@ const GUIDES = {
       { step: "Save and restart", detail: "The new secret takes effect after a server restart. All users will need to sign in again." },
     ],
     note: "Never share or commit this secret.",
+  },
+  mailbox: {
+    title: "Scan a mailbox for invoices & receipts",
+    intro: "Connect a Microsoft 365 / Outlook mailbox so FinTrack pulls PDF and image attachments from your mail, reads them with your local AI, and matches them to transactions — the same review inbox as uploaded receipts. Only attachments are read; nothing is sent to any third party.",
+    steps: [
+      { step: "Register an Azure app", detail: "In portal.azure.com go to App registrations → New registration. Name it e.g. FinTrack Mail. Under Supported account types, pick the option that covers your mailbox (personal Outlook needs \"personal Microsoft accounts\")." },
+      { step: "Add the redirect URI", detail: "Under Authentication → Add a platform → Web, paste the Redirect URI shown in FinTrack (below). It must match exactly, including https and any port." },
+      { step: "Add the Mail.Read permission", detail: "Go to API permissions → Add a permission → Microsoft Graph → Delegated permissions → Mail.Read. offline_access is requested automatically so FinTrack can refresh access." },
+      { step: "Create a client secret", detail: "Certificates & secrets → New client secret. Copy the Value immediately — it is shown once." },
+      { step: "Fill in FinTrack", detail: "Paste the Tenant ID (use common for personal accounts), Application (client) ID and the client secret, then Save." },
+      { step: "Connect the mailbox", detail: 'Click "Connect mailbox", sign in and approve. You are redirected back here and the status shows Connected.' },
+      { step: "Scan", detail: 'Leave auto-scan on to pull new mail on a schedule, or click "Scan now". New documents appear on the Receipts page for review; strong, unambiguous matches are linked automatically.' },
+    ],
+    note: "FinTrack only ever reads attachments and never sends, deletes or moves mail. A scanned document is never turned into a transaction on its own — you confirm each one on the Receipts page.",
   },
 };
 
@@ -921,6 +935,213 @@ function AiConfig() {
   );
 }
 
+// ── Mailbox → Receipts (Microsoft 365) ───────────────────────
+function MailConfig() {
+  // The backend sits behind the SPA's /api proxy in every deployment (and in
+  // dev via Vite's proxy), so this is the address Microsoft must redirect to.
+  const suggestedRedirect = `${window.location.origin}/api/integrations/mail/callback`;
+
+  const [cfg, setCfg] = useState(null);
+  const [secret, setSecret] = useState("");
+  const [msg, setMsg] = useState(null);
+  const [busy, setBusy] = useState(null); // "save" | "connect" | "disconnect" | "scan"
+  const [scanResult, setScanResult] = useState(null);
+
+  async function load() {
+    const r = await api.get("/config");
+    const d = r.data;
+    setCfg({
+      mailEnabled: d.mailEnabled === true,
+      mailAutoScan: d.mailAutoScan !== false,
+      mailScanIntervalMinutes: d.mailScanIntervalMinutes ?? 60,
+      mailLookbackDays: d.mailLookbackDays ?? 30,
+      mailFolder: d.mailFolder || "inbox",
+      msGraphTenant: d.msGraphTenant || "",
+      msGraphClientId: d.msGraphClientId || "",
+      msGraphRedirectUri: d.msGraphRedirectUri || suggestedRedirect,
+      hasMsGraphClientSecret: !!d.hasMsGraphClientSecret,
+      mailConnected: !!d.mailConnected,
+      mailLastScanAt: d.mailLastScanAt,
+      mailLastScanStatus: d.mailLastScanStatus,
+    });
+  }
+
+  useEffect(() => {
+    load();
+    // Coming back from the Microsoft sign-in: show the outcome, then tidy the URL
+    // so a refresh does not repeat the message.
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const outcome = params.get("mail");
+      if (outcome === "connected") setMsg({ type: "success", text: "Mailbox connected. Click \"Scan now\" or wait for the next automatic scan." });
+      else if (outcome === "error") setMsg({ type: "error", text: `Could not connect the mailbox: ${params.get("msg") || "unknown error"}` });
+      if (outcome) window.history.replaceState({}, "", `${window.location.pathname}?tab=mail`);
+    } catch {}
+  }, []);
+
+  const set = (k, v) => setCfg((c) => ({ ...c, [k]: v }));
+
+  async function save(e) {
+    e?.preventDefault();
+    setBusy("save"); setMsg(null);
+    try {
+      await api.put("/config", {
+        mailEnabled: cfg.mailEnabled,
+        mailAutoScan: cfg.mailAutoScan,
+        mailScanIntervalMinutes: cfg.mailScanIntervalMinutes,
+        mailLookbackDays: cfg.mailLookbackDays,
+        mailFolder: cfg.mailFolder,
+        msGraphTenant: cfg.msGraphTenant,
+        msGraphClientId: cfg.msGraphClientId,
+        msGraphRedirectUri: cfg.msGraphRedirectUri,
+        // Blank keeps the stored secret
+        msGraphClientSecret: secret || undefined,
+      });
+      setSecret("");
+      await load();
+      setMsg({ type: "success", text: "Saved" });
+    } catch (err) {
+      setMsg({ type: "error", text: err.response?.data?.error || "Failed to save" });
+    } finally { setBusy(null); }
+  }
+
+  async function connect() {
+    setBusy("connect"); setMsg(null);
+    try {
+      // Save first, so the authorize URL uses what is on screen
+      await save();
+      const { url } = await integrationsApi.mailConnect();
+      window.location.href = url;
+    } catch (err) {
+      setMsg({ type: "error", text: err.response?.data?.error || "Could not start the sign-in" });
+      setBusy(null);
+    }
+  }
+
+  async function disconnect() {
+    if (!confirm("Disconnect the mailbox? Receipts already pulled from mail are kept.")) return;
+    setBusy("disconnect"); setMsg(null);
+    try { await integrationsApi.mailDisconnect(); await load(); setMsg({ type: "success", text: "Mailbox disconnected" }); }
+    catch (err) { setMsg({ type: "error", text: err.response?.data?.error || "Failed to disconnect" }); }
+    finally { setBusy(null); }
+  }
+
+  async function scanNow() {
+    setBusy("scan"); setMsg(null); setScanResult(null);
+    try {
+      const r = await integrationsApi.mailScan();
+      setScanResult(r);
+      await load();
+    } catch (err) {
+      setMsg({ type: "error", text: err.response?.data?.error || "Scan failed" });
+    } finally { setBusy(null); }
+  }
+
+  if (!cfg) return <p style={{ color: "rgba(255,255,255,0.4)", fontSize: 14 }}>Loading…</p>;
+
+  const configured = cfg.msGraphClientId && (cfg.hasMsGraphClientSecret || secret) && cfg.msGraphRedirectUri;
+
+  return (
+    <form onSubmit={save}>
+      <p style={{ color: "rgba(255,255,255,0.5)", fontSize: 14, margin: "0 0 16px", lineHeight: 1.7 }}>
+        Pull invoices and receipts straight from a Microsoft 365 / Outlook mailbox. PDF and image
+        attachments are read with your local AI (Settings → Local AI) and land on the{" "}
+        <strong style={{ color: "rgba(255,255,255,0.7)" }}>Receipts</strong> page, where they are matched to
+        transactions. Strong, unambiguous matches are linked automatically; the rest wait for you.
+      </p>
+
+      <Alert type={msg?.type} message={msg?.text} />
+
+      {/* Connection status */}
+      <div style={{
+        marginBottom: 18, padding: "12px 14px", borderRadius: 10, fontSize: 13, lineHeight: 1.6,
+        background: cfg.mailConnected ? "rgba(52,211,153,0.1)" : "rgba(251,191,36,0.08)",
+        border: `1px solid ${cfg.mailConnected ? "rgba(52,211,153,0.3)" : "rgba(251,191,36,0.25)"}`,
+        color: cfg.mailConnected ? "#34d399" : "#fbbf24",
+      }}>
+        {cfg.mailConnected ? "Mailbox connected" : configured ? "Not connected yet — click Connect mailbox" : "Not configured yet — fill in the Azure app details below"}
+        {cfg.mailLastScanAt && (
+          <div style={{ color: "rgba(255,255,255,0.55)", marginTop: 4 }}>
+            Last scan {new Date(cfg.mailLastScanAt).toLocaleString()}{cfg.mailLastScanStatus ? ` — ${cfg.mailLastScanStatus}` : ""}
+          </div>
+        )}
+        {!cfg.mailLastScanAt && cfg.mailLastScanStatus && (
+          <div style={{ color: "rgba(255,255,255,0.55)", marginTop: 4 }}>{cfg.mailLastScanStatus}</div>
+        )}
+      </div>
+
+      {scanResult && (
+        <div style={{ marginBottom: 18, padding: "12px 14px", borderRadius: 10, fontSize: 13, lineHeight: 1.6, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)" }}>
+          <strong>Scan finished:</strong> {scanResult.created} new document{scanResult.created === 1 ? "" : "s"}, {scanResult.linked} linked automatically, {scanResult.skipped} already seen{scanResult.failed ? `, ${scanResult.failed} could not be read` : ""}.
+          {scanResult.created > 0 && <> <a href="/receipts" style={{ color: "#a5b4fc" }}>Review on the Receipts page →</a></>}
+          {scanResult.errors?.length > 0 && (
+            <ul style={{ margin: "8px 0 0", paddingLeft: 18, color: "rgba(255,255,255,0.5)", fontSize: 12 }}>
+              {scanResult.errors.slice(0, 5).map((e, i) => <li key={i}>{e}</li>)}
+              {scanResult.errors.length > 5 && <li>…and {scanResult.errors.length - 5} more</li>}
+            </ul>
+          )}
+        </div>
+      )}
+
+      <Field label="Redirect URI — add this to your Azure app registration (Web platform)">
+        <input className="glass-input" style={{ ...inp, fontSize: 13 }} value={cfg.msGraphRedirectUri} onChange={(e) => set("msGraphRedirectUri", e.target.value)} />
+      </Field>
+      {cfg.msGraphRedirectUri !== suggestedRedirect && (
+        <div style={{ fontSize: 12, color: "rgba(255,255,255,0.4)", margin: "-6px 0 12px" }}>
+          Suggested for this address: <code style={{ userSelect: "all" }}>{suggestedRedirect}</code>{" "}
+          <button type="button" className="glass-btn glass-btn-ghost" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => set("msGraphRedirectUri", suggestedRedirect)}>Use</button>
+        </div>
+      )}
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+        <Field label="Tenant ID"><input className="glass-input" style={inp} value={cfg.msGraphTenant} onChange={(e) => set("msGraphTenant", e.target.value)} placeholder="common (personal) or your tenant ID" /></Field>
+        <Field label="Client ID (Application ID)"><input className="glass-input" style={inp} value={cfg.msGraphClientId} onChange={(e) => set("msGraphClientId", e.target.value)} placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" /></Field>
+      </div>
+      <Field label={`Client secret${cfg.hasMsGraphClientSecret ? " (leave blank to keep current)" : ""}`}>
+        <input className="glass-input" style={inp} type="password" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder={cfg.hasMsGraphClientSecret ? "••••••••" : "Paste client secret…"} autoComplete="new-password" />
+      </Field>
+
+      <Divider />
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+        <Field label="Folder"><input className="glass-input" style={inp} value={cfg.mailFolder} onChange={(e) => set("mailFolder", e.target.value)} placeholder="inbox" /></Field>
+        <Field label="Look back (days)"><input className="glass-input" style={inp} type="number" min={1} max={365} value={cfg.mailLookbackDays} onChange={(e) => set("mailLookbackDays", e.target.value)} /></Field>
+        <Field label="Scan every (minutes)"><input className="glass-input" style={inp} type="number" min={5} max={1440} value={cfg.mailScanIntervalMinutes} onChange={(e) => set("mailScanIntervalMinutes", e.target.value)} /></Field>
+      </div>
+
+      <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 14, color: "rgba(255,255,255,0.8)", margin: "6px 0 8px" }}>
+        <input type="checkbox" checked={cfg.mailEnabled} onChange={(e) => set("mailEnabled", e.target.checked)} style={{ accentColor: "#818cf8", width: 16, height: 16 }} />
+        Enable mailbox scanning
+      </label>
+      <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 14, color: "rgba(255,255,255,0.8)", marginBottom: 20 }}>
+        <input type="checkbox" checked={cfg.mailAutoScan} onChange={(e) => set("mailAutoScan", e.target.checked)} style={{ accentColor: "#818cf8", width: 16, height: 16 }} />
+        Scan automatically on the interval above
+      </label>
+
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+        <button type="submit" className="glass-btn glass-btn-primary" style={{ padding: "9px 20px" }} disabled={!!busy}>{busy === "save" ? "Saving…" : "Save"}</button>
+        {cfg.mailConnected ? (
+          <>
+            <button type="button" className="glass-btn glass-btn-ghost" style={{ padding: "9px 20px" }} onClick={scanNow} disabled={!!busy || !cfg.mailEnabled} title={cfg.mailEnabled ? "" : "Enable mailbox scanning first"}>
+              {busy === "scan" ? "Scanning…" : "Scan now"}
+            </button>
+            <button type="button" className="glass-btn glass-btn-danger" style={{ padding: "9px 20px" }} onClick={disconnect} disabled={!!busy}>Disconnect</button>
+          </>
+        ) : (
+          <button type="button" className="glass-btn glass-btn-ghost" style={{ padding: "9px 20px" }} onClick={connect} disabled={!!busy || !configured}>
+            {busy === "connect" ? "Redirecting…" : "Connect mailbox"}
+          </button>
+        )}
+      </div>
+      {busy === "scan" && (
+        <div style={{ fontSize: 12, color: "rgba(255,255,255,0.4)", marginTop: 10 }}>
+          Each attachment goes through your local model, so a large batch can take a few minutes.
+        </div>
+      )}
+    </form>
+  );
+}
+
 // ── SSO / Microsoft ──────────────────────────────────────────
 function SsoConfig() {
   const [cfg, setCfg] = useState({ oidcEnabled: false, oidcTenantId: "", oidcClientId: "", oidcClientSecret: "", hasOidcClientSecret: false });
@@ -1022,7 +1243,7 @@ const BACKUP_TYPES = [
 
 function BackupConfigForm({ initial, onSave, onCancel }) {
   const defaultConfig = {
-    smb: { path: "" },
+    smb: { path: "", username: "", password: "", domain: "" },
     sftp: { host: "", port: "22", username: "", password: "", remotePath: "/backups" },
     onedrive: { tenantId: "", clientId: "", clientSecret: "", driveId: "", folder: "FinTrack" },
     googledrive: { serviceAccountJson: "", folderId: "" },
@@ -1058,7 +1279,19 @@ function BackupConfigForm({ initial, onSave, onCancel }) {
         </Field>
       </div>
 
-      {type === "smb" && <Field label="Destination path"><input className="glass-input" style={inp} value={config.path || ""} onChange={e => setField("path", e.target.value)} placeholder="\\\\server\\share\\backups" /></Field>}
+      {type === "smb" && (
+        <>
+          <Field label="Destination path"><input className="glass-input" style={inp} value={config.path || ""} onChange={e => setField("path", e.target.value)} placeholder={"\\\\nas\\share\\backups"} /></Field>
+          <p style={{ color: "rgba(255,255,255,0.4)", fontSize: 12, margin: "8px 0 10px" }}>
+            Leave the login blank if the share is already mounted on the server. Fill it in to connect to the share directly (needed when FinTrack runs in a container that has no mounted drive).
+          </p>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+            <Field label="Username"><input className="glass-input" style={inp} value={config.username || ""} onChange={e => setField("username", e.target.value)} placeholder="optional" autoComplete="off" /></Field>
+            <Field label="Password"><input className="glass-input" style={inp} type="password" value={config.password || ""} onChange={e => setField("password", e.target.value)} placeholder="••••••••" autoComplete="new-password" /></Field>
+            <Field label="Domain"><input className="glass-input" style={inp} value={config.domain || ""} onChange={e => setField("domain", e.target.value)} placeholder="WORKGROUP" /></Field>
+          </div>
+        </>
+      )}
 
       {type === "sftp" && (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 80px", gap: 10 }}>
@@ -1173,6 +1406,7 @@ const NAV_TABS = [
   { id: "users",      label: "Users",      icon: "👥", adminOnly: true },
   { id: "server",     label: "Server",     icon: "⚙",  adminOnly: true },
   { id: "ai",         label: "Local AI",   icon: "✨", adminOnly: true },
+  { id: "mail",       label: "Mailbox",    icon: "📧", adminOnly: true },
   { id: "sso",        label: "SSO",        icon: "🔑", adminOnly: true },
   { id: "backups",    label: "Backups",    icon: "💾", adminOnly: true },
 ];
@@ -1239,7 +1473,15 @@ function VersionInfo() {
 export default function Settings() {
   const { user, logout } = useAuth();
   const isAdmin = user?.role === "admin";
-  const [activeTab, setActiveTab] = useState("appearance");
+  // Honour ?tab= so the Microsoft 365 OAuth callback can land straight on the
+  // Mailbox tab after redirecting back.
+  const initialTab = (() => {
+    try {
+      const t = new URLSearchParams(window.location.search).get("tab");
+      return NAV_TABS.some((x) => x.id === t) ? t : "appearance";
+    } catch { return "appearance"; }
+  })();
+  const [activeTab, setActiveTab] = useState(initialTab);
   const [twoFactorEnabled, setTwoFactorEnabled] = useState(false);
 
   useEffect(() => {
@@ -1329,6 +1571,13 @@ export default function Settings() {
           <>
             <SectionTitle>Local AI (Ollama)</SectionTitle>
             <AiConfig />
+          </>
+        )}
+
+        {isAdmin && activeTab === "mail" && (
+          <>
+            <SectionTitle help={GUIDES.mailbox}>Mailbox → Receipts</SectionTitle>
+            <MailConfig />
           </>
         )}
 
