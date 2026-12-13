@@ -27,8 +27,10 @@ backend/
   src/middleware/auth.js        # JWT auth middleware
   src/routes/                   # auth, accounts, transactions, categories,
                                 #   recurring, import, stats, goals, backup,
-                                #   users, config, version
-  src/services/                 # backupService, recurringService, jwtSecret
+                                #   users, config, version, receipts,
+                                #   integrations (mailbox OAuth + scan)
+  src/services/                 # backupService, recurringService, jwtSecret,
+                                #   receipts, msGraph, mailScan, ...
 frontend/
   src/pages/                    # Dashboard, Accounts, Transactions, Categories,
                                 #   Recurring, Goals, Loans, Import, Settings, Login
@@ -88,7 +90,7 @@ To actually get Watchtower auto-updates, images must be published (GitHub Action
 
 `backend/package.json` `version` is the **single source of truth** — bump it on
 every meaningful change (keep `frontend/package.json` in sync for tidiness).
-Currently **1.34.1**.
+Currently **1.35.0**.
 
 - `GET /version` → `{ version, buildTime }` (authenticated)
 - `GET /version/check` → compares against the `version` in `backend/package.json`
@@ -301,6 +303,59 @@ strong **and** unambiguous (no runner-up scoring as high), leaving the rest for
 review — so a batch can be approved in one click without guessing. Nothing else
 is ever written automatically; the image is shown beside the values so a misread
 digit is caught before it becomes a transaction. When the automatic match misses, a manual search (GET /receipts/search-transactions, by description or amount, all dates) links an existing transaction instead of creating a duplicate.
+
+## Mailbox → receipts (v1.35.0)
+
+Invoices and receipts are pulled from a Microsoft 365 / Outlook mailbox and fed
+through the **same pipeline as an uploaded receipt** — no parallel model. A mail
+attachment becomes an ordinary `Receipt` with `source: "email"`, so review, link,
+create-transaction and dismiss all work unchanged on the Receipts page.
+
+- `services/msGraph.js` — delegated OAuth (authorization code, scope
+  `offline_access Mail.Read`), refresh token in `Settings.msGraphRefreshToken`
+  (rotated tokens are persisted). Lists messages with attachments in
+  `Settings.mailFolder` within `mailLookbackDays`; keeps PDFs and images, skips
+  small inline images (logos/signatures) and non-documents.
+- `services/mailScan.js` — per attachment: dedup on `Receipt.externalId`
+  (`<messageId>:<attachmentId>`, unique) **before** calling the model, then
+  `extractFromFile` → store file in `uploads/receipts` → create PENDING receipt →
+  link only an unambiguous strong match (same rule as `/receipts/auto-link`). One
+  bad attachment is counted and reported, never aborts the run. Nothing ever
+  creates a transaction.
+- `routes/integrations.js` exports two routers: `publicRouter` (the OAuth
+  callback, mounted **before** the JWT middleware — the browser arrives straight
+  from Microsoft) and `authedRouter` (status, connect, disconnect, scan). The
+  callback is protected by a one-time in-memory `state` (10-min TTL, replay is
+  refused) and redirects to `${FRONTEND_URL}/settings?tab=mail&mail=…`; with no
+  `FRONTEND_URL` (the Portainer deploy) that is a same-origin relative redirect.
+- Redirect URI to register in Azure: `<origin>/api/integrations/mail/callback`
+  (through the SPA's `/api` proxy; Settings → Mailbox suggests it).
+- Cron ticks every 5 min; `maybeScheduledScan` only scans when auto-scan is on
+  and `mailScanIntervalMinutes` has passed since `mailLastScanAt`.
+- **Deleting an email receipt leaves a tombstone** (`status: "DISCARDED"`, file and
+  values removed, hidden from `GET /receipts`). Deleting the row outright let the
+  next scan re-import the same attachment from within the look-back window.
+- `/config` never returns the client secret or refresh token — only
+  `hasMsGraphClientSecret` / `mailConnected`; a blank secret on PUT keeps the old.
+
+## SMB backups with a login (v1.35.0)
+
+An SMB destination with a username uses the **`smbclient` CLI** (installed in the
+backend Docker image), not a JS library. The JS SMB clients (`@marsaud/smb2` and
+forks) only do NTLMv1 with DES/MD4, which Node 20's OpenSSL 3 rejects with
+`ERR_OSSL_EVP_UNSUPPORTED` — thrown from a socket callback, so it **crashes the
+whole backend** — and which modern NAS firmware disables anyway. Verified against
+a real Samba share before switching.
+
+- `\\host\share\a\b` (or forward slashes) is parsed into host, share and
+  folders; each folder level is `mkdir`'d (an existing one is fine), then `cd` +
+  `put`. Names with `"`, `;` or newlines are refused (they would break out of the
+  `-c` command string).
+- The password goes in a mode-600 temp auth file (`-A`), never on the command
+  line, and is deleted afterwards. `-s /dev/null` ignores any host smb.conf.
+- NT_STATUS codes are turned into actionable messages (wrong login, share not
+  found, access denied, host unreachable) shown as the destination's last status.
+- No username → the old behaviour: plain file copy to a path mounted on the host.
 
 ## Investments (holdings)
 

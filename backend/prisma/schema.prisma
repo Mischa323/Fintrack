@@ -207,9 +207,16 @@ model Receipt {
   currency   String?
   kind       String? // RECEIPT | INVOICE | PAYSLIP | UNKNOWN
   rawText    String?
+  // Where the document came from, and (for email) which message it was pulled
+  // from so the same attachment is never imported twice.
+  source       String    @default("upload") // upload | email
+  externalId   String?   @unique            // "<messageId>:<attachmentId>" for email de-dup
+  emailSubject String?
+  emailFrom    String?
+  emailDate    DateTime?
   transactionId String?
   transaction   Transaction? @relation(fields: [transactionId], references: [id], onDelete: SetNull)
-  status     String    @default("PENDING") // PENDING | MATCHED | CREATED | UNMATCHED
+  status     String    @default("PENDING") // PENDING | MATCHED | CREATED | UNMATCHED | DISCARDED (deleted email receipt, kept as a de-dup tombstone)
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
 
@@ -263,6 +270,20 @@ model Settings {
   // Temporary read-only key for /diagnostics (SHA-256 hex; plaintext is shown once)
   diagnosticsKeyHash      String?
   diagnosticsKeyExpiresAt DateTime?
+  // Email → receipt automation (Microsoft Graph, delegated OAuth, Mail.Read)
+  mailEnabled             Boolean   @default(false)
+  mailProvider            String    @default("msgraph")
+  mailAutoScan            Boolean   @default(true)
+  mailScanIntervalMinutes Int       @default(60)
+  mailLookbackDays        Int       @default(30)
+  mailFolder              String    @default("inbox")
+  msGraphTenant           String?
+  msGraphClientId         String?
+  msGraphClientSecret     String?
+  msGraphRedirectUri      String?
+  msGraphRefreshToken     String?
+  mailLastScanAt          DateTime?
+  mailLastScanStatus      String?
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 }

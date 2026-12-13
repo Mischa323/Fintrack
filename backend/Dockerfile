@@ -15,8 +15,11 @@ RUN npx prisma generate
 
 FROM node:20-slim AS runner
 WORKDIR /app
+# smbclient: SMB backups with a username/password. The pure-JS SMB libraries
+# only speak NTLMv1 with DES/MD4, which Node's OpenSSL 3 refuses (and modern
+# NAS firmware disables), so the official Samba client does the transfer.
 RUN apt-get update -y \
-  && apt-get install -y --no-install-recommends openssl ca-certificates \
+  && apt-get install -y --no-install-recommends openssl ca-certificates smbclient \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/prisma ./prisma
