@@ -96,25 +96,49 @@ async function graphGet(accessToken, url) {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(json.error?.message || `Graph request failed (${res.status})`);
+  if (!res.ok) {
+    const err = new Error(json.error?.message || `Graph request failed (${res.status})`);
+    err.code = json.error?.code;
+    if (err.code && !err.message.includes(err.code)) err.message += ` (${err.code})`;
+    throw err;
+  }
   return json;
 }
 
 // List recent messages that have attachments, received on/after `since`.
 // Follows Graph's paging so a busy inbox is not cut off at the first page;
 // `max` keeps a very long look-back bounded.
+//
+// Graph only sorts a filtered list when the $orderby property comes FIRST in
+// $filter; otherwise it refuses with "The restriction or sort order is too
+// complex for this operation" (InefficientFilter). So receivedDateTime leads.
+// The order is not needed (every message is read), so should a mailbox still
+// refuse, the listing is retried without $orderby.
 async function listCandidateMessages(accessToken, { since, folder = "inbox", top = 50, max = 1000 }) {
   const sinceIso = new Date(since).toISOString();
-  const params = new URLSearchParams({
-    $filter: `hasAttachments eq true and receivedDateTime ge ${sinceIso}`,
-    $orderby: "receivedDateTime desc",
-    $top: String(top),
-    $select: "id,subject,from,receivedDateTime,hasAttachments",
-  });
-  let url = `/me/mailFolders/${encodeURIComponent(folder)}/messages?${params.toString()}`;
+  const query = (sorted) => {
+    const params = new URLSearchParams({
+      $filter: `receivedDateTime ge ${sinceIso} and hasAttachments eq true`,
+      $top: String(top),
+      $select: "id,subject,from,receivedDateTime,hasAttachments",
+    });
+    if (sorted) params.set("$orderby", "receivedDateTime desc");
+    return `/me/mailFolders/${encodeURIComponent(folder)}/messages?${params.toString()}`;
+  };
+
+  let url = query(true);
   const out = [];
   while (url && out.length < max) {
-    const json = await graphGet(accessToken, url);
+    let json;
+    try {
+      json = await graphGet(accessToken, url);
+    } catch (err) {
+      if (out.length === 0 && url.includes("orderby") && /too complex|InefficientFilter/i.test(err.message)) {
+        url = query(false);
+        continue;
+      }
+      throw err;
+    }
     out.push(...(json.value || []));
     url = json["@odata.nextLink"] || null;
   }

@@ -91,7 +91,7 @@ To actually get Watchtower auto-updates, images must be published (GitHub Action
 
 `backend/package.json` `version` is the **single source of truth** — bump it on
 every meaningful change (keep `frontend/package.json` in sync for tidiness).
-Currently **1.37.0**.
+Currently **1.37.1**.
 
 - `GET /version` → `{ version, buildTime }` (authenticated)
 - `GET /version/check` → compares against the `version` in `backend/package.json`
@@ -353,6 +353,13 @@ create-transaction and dismiss all work unchanged on the Receipts page.
   (rotated tokens are persisted). Lists messages with attachments in
   `Settings.mailFolder` within `mailLookbackDays`; keeps PDFs and images, skips
   small inline images (logos/signatures) and non-documents.
+- **Graph refuses a sorted filter unless the `$orderby` property leads the
+  `$filter`** ("The restriction or sort order is too complex for this operation",
+  `InefficientFilter`). v1.35–1.37.0 filtered `hasAttachments … and
+  receivedDateTime …` with `$orderby=receivedDateTime` and every real scan failed
+  at listing; the fake mailbox did not enforce the rule. Now `receivedDateTime`
+  comes first, and on that error the listing retries without `$orderby` (order is
+  not needed). Graph error codes are appended to the message.
 - `services/mailScan.js` — per attachment: dedup on `Receipt.externalId`
   (`<messageId>:<attachmentId>`, unique) **before** calling the model, then
   `extractFromFile` → store file in `uploads/receipts` → create PENDING receipt →
