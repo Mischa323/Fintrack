@@ -386,3 +386,25 @@ select option {
   100% { transform: translateX(290%); }
 }
 .scan-indeterminate { animation: scan-indeterminate 1.4s ease-in-out infinite; }
+
+/* Background tasks: floating pills, bottom-right, beneath modals (z 50) */
+.bg-pills {
+  position: fixed; right: 18px; bottom: 18px; z-index: 40;
+  display: flex; flex-direction: column; gap: 8px; align-items: flex-end;
+}
+.bg-pill {
+  display: flex; align-items: center; gap: 10px; min-width: 230px; max-width: 320px;
+  padding: 10px 14px; border-radius: 14px; cursor: pointer;
+  font-size: 13px; color: #fff;
+  background: rgba(30, 27, 75, 0.92); border: 1px solid rgba(129, 140, 248, 0.45);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); backdrop-filter: blur(10px);
+}
+.bg-pill:hover { border-color: rgba(165, 180, 252, 0.8); }
+.bg-pill-x {
+  margin-left: auto; background: none; border: none; color: rgba(255,255,255,0.45);
+  font-size: 18px; cursor: pointer; padding: 0 2px; line-height: 1;
+}
+@media (max-width: 768px) {
+  .bg-pills { left: 12px; right: 12px; bottom: 12px; align-items: stretch; }
+  .bg-pill { max-width: none; }
+}

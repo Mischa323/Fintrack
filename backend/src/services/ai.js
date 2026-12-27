@@ -225,7 +225,7 @@ function resolveCategory(raw, categories) {
 
 // Returns one suggestion per transaction that the model answered for. Anything
 // it skipped or answered nonsensically is simply left out rather than guessed.
-async function suggestForTransactions(transactionIds) {
+async function suggestForTransactions(transactionIds, { onBatch, isCancelled } = {}) {
   const { provider, url, apiKey, model, language } = await getConfig();
   if (!model) throw new Error("No model configured — set one in Settings first");
 
@@ -243,7 +243,10 @@ async function suggestForTransactions(transactionIds) {
   let failureReason = null;
 
   for (let start = 0; start < transactions.length; start += BATCH_SIZE) {
+    if (isCancelled?.()) break;
     const batch = transactions.slice(start, start + BATCH_SIZE);
+    const before = { suggestions: suggestions.length, failed };
+    let batchError = null;
     const rows = batch.map((t, index) => ({
       i: index + 1,
       description: t.description,
@@ -263,6 +266,8 @@ async function suggestForTransactions(transactionIds) {
       // told that instead of seeing "0 suggestions".
       failed += batch.length;
       if (!failureReason) failureReason = err.message;
+      batchError = err.message;
+      await onBatch?.({ start, size: batch.length, total: transactions.length, suggested: 0, failed: batch.length, error: batchError });
       continue;
     }
 
@@ -284,9 +289,13 @@ async function suggestForTransactions(transactionIds) {
       });
     }
     failed += batch.length - answers.filter((a) => batch[Number(a.i) - 1]).length;
+    await onBatch?.({
+      start, size: batch.length, total: transactions.length,
+      suggested: suggestions.length - before.suggestions, failed: failed - before.failed, error: null,
+    });
   }
 
-  return { suggestions, failed, model, failureReason };
+  return { suggestions, failed, model, failureReason, total: transactions.length };
 }
 
 // Proposes which categories cover the same ground and could be folded together.

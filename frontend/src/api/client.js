@@ -218,6 +218,8 @@ export const users = {
 export const config = {
   get: () => api.get("/config").then((r) => r.data),
   update: (data) => api.put("/config", data).then((r) => r.data),
+  // Import wizard: { useLast?, last?, defaults? } merged into what is stored
+  importPrefs: (data) => api.patch("/config/import-prefs", data).then((r) => r.data),
 };
 
 export const integrations = {

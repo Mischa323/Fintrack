@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Outlet, NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import BackgroundTasks from "./BackgroundTasks";
 
 const NAV = [
   { to: "/dashboard", icon: "◈", label: "Dashboard" },
@@ -85,6 +86,7 @@ export default function Layout() {
       <main className="main-content">
         <Outlet />
       </main>
+      <BackgroundTasks />
     </div>
   );
 }
