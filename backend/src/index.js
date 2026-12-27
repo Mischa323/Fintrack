@@ -21,6 +21,8 @@ const versionRouter = require("./routes/version");
 const holdingsRouter = require("./routes/holdings");
 const aiRouter = require("./routes/ai");
 const receiptsRouter = require("./routes/receipts");
+const scanJobsRouter = require("./routes/scanJobs");
+const scanJobs = require("./services/scanJobs");
 const diagnosticsRouter = require("./routes/diagnostics");
 const { publicRouter: integrationsPublicRouter, authedRouter: integrationsAuthedRouter } = require("./routes/integrations");
 const { processRecurring } = require("./services/recurringService");
@@ -68,6 +70,7 @@ app.use("/version", versionRouter);
 app.use("/holdings", holdingsRouter);
 app.use("/ai", aiRouter);
 app.use("/receipts", receiptsRouter);
+app.use("/scan-jobs", scanJobsRouter);
 app.use("/integrations", integrationsAuthedRouter);
 
 app.get("/health", (_, res) => res.json({ status: "ok" }));
@@ -95,6 +98,7 @@ cron.schedule("*/5 * * * *", () => {
 });
 
 initJwtSecret()
+  .then(() => scanJobs.markInterrupted())
   .then(() => {
     app.listen(PORT, () => {
       console.log(`Finance tracker backend running on port ${PORT}`);

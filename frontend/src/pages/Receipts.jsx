@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { receipts as receiptsApi, accounts as accountsApi, categories as catsApi, integrations as integrationsApi } from "../api/client";
 import GlassCard from "../components/GlassCard";
+import useScanJob, { formatDuration } from "../hooks/useScanJob";
 
 const fmt = (n) => new Intl.NumberFormat("nl-NL", { style: "currency", currency: "EUR" }).format(n);
 const fmtDate = (d) => (d ? new Date(d).toLocaleDateString() : "—");
@@ -307,7 +308,8 @@ export default function Receipts() {
   const [msg, setMsg] = useState(null);
   const [review, setReview] = useState(null);
   const [mail, setMail] = useState(null);
-  const [scanning, setScanning] = useState(false);
+  const [mailJobId, setMailJobId] = useState(null);
+  const [uploadJobId, setUploadJobId] = useState(null);
   const fileRef = useRef();
 
   const load = () => receiptsApi.list().then(setItems);
@@ -319,61 +321,83 @@ export default function Receipts() {
     integrationsApi.mailStatus().then(setMail).catch(() => setMail(null));
   }, []);
 
+  // Both a mailbox scan and a batch upload run on the server; these follow the
+  // job, refresh the list as documents land, and report when it ends.
+  const jobSummary = (j) =>
+    `${j.created} new document${j.created === 1 ? "" : "s"}`
+    + (j.kind === "mail" ? `, ${j.linked} linked automatically` + (j.skipped ? `, ${j.skipped} already seen` : "") : "")
+    + (j.failed ? ` — ${j.failed} could not be read${j.errors?.[0] ? ` (${j.errors[0].item ? j.errors[0].item + ": " : ""}${j.errors[0].message})` : ""}` : "");
+
+  const mailJob = useScanJob(mailJobId, (j) => {
+    setMailJobId(null);
+    load();
+    integrationsApi.mailStatus().then(setMail).catch(() => {});
+    setMsg({
+      error: j.status === "failed",
+      text: j.status === "failed" ? `Mailbox scan failed: ${j.message}` : `Mailbox scanned: ${jobSummary(j)}`,
+    });
+  });
+  const uploadJob = useScanJob(uploadJobId, (j) => {
+    setUploadJobId(null);
+    load();
+    setMsg({ error: j.created === 0 && j.failed > 0, text: `Read ${j.created} of ${j.total}` + (j.failed ? ` — ${jobSummary(j).split(" — ")[1]}` : "") });
+  });
+  const scanning = !!mailJobId;
+
+  // Refresh the list every few documents so they appear while the job runs
+  const landed = (mailJob?.created || 0) + (uploadJob?.processed || 0);
+  useEffect(() => { if (landed) load(); }, [landed]);
+
   // Pull new attachments from the connected mailbox now, rather than waiting
   // for the scheduled scan.
   const scanMail = async () => {
-    setScanning(true);
     setMsg(null);
     try {
       const r = await integrationsApi.mailScan();
-      await load();
-      setMsg({
-        text: `Mailbox scanned: ${r.created} new document${r.created === 1 ? "" : "s"}, ${r.linked} linked automatically`
-          + (r.skipped ? `, ${r.skipped} already seen` : "")
-          + (r.failed ? ` — ${r.failed} could not be read${r.errors?.[0] ? ` (${r.errors[0]})` : ""}` : ""),
-      });
+      setMailJobId(r.jobId);
     } catch (e) {
-      setMsg({ error: true, text: e.response?.data?.error || e.message });
-    } finally {
-      setScanning(false);
+      // Already running (e.g. the scheduled scan): follow that one instead
+      if (e.response?.status === 409 && e.response.data?.jobId) setMailJobId(e.response.data.jobId);
+      else setMsg({ error: true, text: e.response?.data?.error || e.message });
     }
   };
 
   const upload = async (files) => {
     if (!files?.length) return;
-    setUploading(true);
     setMsg(null);
 
-    // One at a time: the model reads a single document per request. A failure on
-    // one file must not lose the rest, so each is caught and reported at the end.
-    let last = null;
-    let done = 0;
-    const failed = [];
-    for (const [index, file] of files.entries()) {
-      setProgress({ current: index + 1, total: files.length, name: file.name });
+    // Several files are read on the server in the background, so leaving the
+    // page does not stop them; progress shows here and on Scan status.
+    if (files.length > 1) {
+      setUploading(true);
+      setProgress({ uploading: true, total: files.length });
       try {
-        last = await receiptsApi.upload(file);
-        done++;
+        const r = await receiptsApi.uploadBatch(files);
+        setUploadJobId(r.jobId);
       } catch (e) {
-        failed.push(`${file.name}: ${e.response?.data?.error || e.message}`);
+        setMsg({ error: true, text: e.response?.data?.error || e.message });
+      } finally {
+        setUploading(false);
+        setProgress(null);
       }
-    }
-
-    setProgress(null);
-    setUploading(false);
-    await load();
-
-    if (done === 0) {
-      setMsg({ error: true, text: failed[0] || "Nothing could be read" });
       return;
     }
-    setMsg({
-      text: `Read ${done} of ${files.length} document${files.length === 1 ? "" : "s"}`
-        + (failed.length ? ` — ${failed.length} failed: ${failed[0]}` : ""),
-      error: failed.length > 0 && done === 0,
-    });
-    // A single upload goes straight to review; a batch is reviewed from the list
-    if (files.length === 1 && last) setReview({ receipt: last.receipt, matches: last.matches });
+
+    // A single document is read right away and goes straight to review
+    const [file] = files;
+    setUploading(true);
+    setProgress({ current: 1, total: 1, name: file.name });
+    try {
+      const last = await receiptsApi.upload(file);
+      await load();
+      setMsg({ text: `Read ${file.name}` });
+      setReview({ receipt: last.receipt, matches: last.matches });
+    } catch (e) {
+      setMsg({ error: true, text: `${file.name}: ${e.response?.data?.error || e.message}` });
+    } finally {
+      setUploading(false);
+      setProgress(null);
+    }
   };
 
   // Links everything whose best candidate is unambiguous and leaves the rest
@@ -425,7 +449,9 @@ export default function Receipts() {
             disabled={scanning}
             title={mail.lastScanAt ? `Last scan ${new Date(mail.lastScanAt).toLocaleString()}` : "Pull invoices and receipts from your mailbox"}
           >
-            {scanning ? "Scanning mailbox…" : "📧 Scan mailbox"}
+            {scanning
+              ? (mailJob?.total ? `Scanning mailbox… ${mailJob.processed}/${mailJob.total}` : "Scanning mailbox…")
+              : "📧 Scan mailbox"}
           </button>
         ) : mail && (
           <a href="/settings?tab=mail" className="glass-btn glass-btn-ghost" style={{ padding: "10px 18px", textDecoration: "none" }}
@@ -460,28 +486,39 @@ export default function Receipts() {
 
       <GlassCard style={{ padding: 22 }}>
         <div
-          onClick={() => fileRef.current.click()}
+          onClick={() => { if (!uploading && !uploadJobId) fileRef.current.click(); }}
           onDragOver={(e) => e.preventDefault()}
-          onDrop={(e) => { e.preventDefault(); upload([...e.dataTransfer.files]); }}
+          onDrop={(e) => { e.preventDefault(); if (!uploading && !uploadJobId) upload([...e.dataTransfer.files]); }}
           style={{
             border: "2px dashed rgba(255,255,255,0.15)", borderRadius: 14,
-            padding: "28px 20px", textAlign: "center", cursor: uploading ? "default" : "pointer",
+            padding: "28px 20px", textAlign: "center", cursor: uploading || uploadJob ? "default" : "pointer",
           }}
         >
           <div style={{ fontSize: 28, marginBottom: 6 }}>🧾</div>
           <div style={{ fontWeight: 500 }}>
-            {uploading
-              ? (progress ? `Reading ${progress.current} of ${progress.total}: ${progress.name}` : "Reading…")
-              : "Drop receipts, invoices or payslips here"}
+            {uploadJob
+              ? `Reading ${Math.min(uploadJob.processed + 1, uploadJob.total)} of ${uploadJob.total}${uploadJob.current ? `: ${uploadJob.current}` : ""}`
+              : uploading
+                ? (progress?.uploading ? `Uploading ${progress.total} files…` : progress ? `Reading ${progress.name}` : "Reading…")
+                : "Drop receipts, invoices or payslips here"}
           </div>
           <div style={{ fontSize: 13, color: "rgba(255,255,255,0.4)", marginTop: 4 }}>
-            {uploading
-              ? "PDFs take a second or two; photos up to a minute on a local model"
-              : "or click to browse — images and PDFs, several at once"}
+            {uploadJob
+              ? <>{uploadJob.remaining} to go{uploadJob.etaMs != null && ` · about ${formatDuration(uploadJob.etaMs)} left`}{uploadJob.failed ? ` · ${uploadJob.failed} failed` : ""} · you can leave this page — <a href="/scans" onClick={(e) => e.stopPropagation()} style={{ color: "#a5b4fc" }}>Scan status</a></>
+              : uploading
+                ? "PDFs take a second or two; photos up to a minute on a local model"
+                : "or click to browse — images and PDFs, several at once"}
           </div>
         </div>
         <input ref={fileRef} type="file" accept="image/*,application/pdf" multiple style={{ display: "none" }} onChange={(e) => upload([...e.target.files])} />
 
+        {mailJob && mailJob.status === "running" && (
+          <div style={{ marginTop: 14, fontSize: 13, color: "rgba(255,255,255,0.6)" }}>
+            📧 {mailJob.total ? `Reading ${mailJob.processed} of ${mailJob.total} documents from your mailbox (${mailJob.remaining} to go)` : mailJob.phase || "Scanning mailbox…"}
+            {mailJob.failed ? <span style={{ color: "#f87171" }}> · {mailJob.failed} failed</span> : null}
+            {" · "}<a href="/scans" style={{ color: "#a5b4fc" }}>Follow on Scan status</a>
+          </div>
+        )}
         {msg && (
           <div style={{ marginTop: 14, fontSize: 13, color: msg.error ? "#f87171" : "#34d399" }}>
             {msg.error ? "" : "✓ "}{msg.text}

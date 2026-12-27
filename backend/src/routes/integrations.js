@@ -2,7 +2,7 @@ const express = require("express");
 const crypto = require("crypto");
 const { PrismaClient } = require("@prisma/client");
 const msGraph = require("../services/msGraph");
-const { scanMailbox } = require("../services/mailScan");
+const { startMailScan } = require("../services/mailScan");
 
 const prisma = new PrismaClient();
 
@@ -95,11 +95,14 @@ authedRouter.post("/mail/disconnect", async (req, res) => {
 });
 
 // ---- scan now -------------------------------------------------------------
+// Starts the scan in the background and returns its job id at once; progress
+// and errors are followed on GET /scan-jobs/:id (the Scan status page).
 authedRouter.post("/mail/scan", async (req, res) => {
   try {
-    const result = await scanMailbox({ markStatus: true });
+    const result = await startMailScan({ trigger: "manual" });
+    if (result.busy) return res.status(409).json({ error: result.reason, jobId: result.jobId });
     if (!result.ok) return res.status(400).json({ error: result.reason });
-    res.json(result);
+    res.status(202).json({ jobId: result.jobId });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

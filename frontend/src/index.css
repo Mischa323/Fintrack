@@ -379,3 +379,10 @@ select option {
     padding: 18px 16px calc(18px + env(safe-area-inset-bottom, 0px));
   }
 }
+
+/* Scan status: progress bar while the total is not known yet */
+@keyframes scan-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(290%); }
+}
+.scan-indeterminate { animation: scan-indeterminate 1.4s ease-in-out infinite; }

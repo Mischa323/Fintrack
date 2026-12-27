@@ -335,3 +335,27 @@ model RecurringTransaction {
   createdAt    DateTime      @default(now())
   updatedAt    DateTime      @updatedAt
 }
+
+// One run of a mailbox scan or a batch of uploaded receipts, so its progress and
+// errors can be followed on the Scan status page and looked back on later.
+model ScanJob {
+  id         String    @id @default(cuid())
+  kind       String // mail | upload
+  trigger    String    @default("manual") // manual | scheduled
+  status     String    @default("running") // running | done | failed | cancelled | interrupted
+  phase      String?
+  total      Int       @default(0)
+  processed  Int       @default(0)
+  created    Int       @default(0)
+  linked     Int       @default(0)
+  skipped    Int       @default(0)
+  failed     Int       @default(0)
+  current    String?
+  message    String?
+  errors     String    @default("[]") // JSON [{ item, message, at }]
+  startedAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  finishedAt DateTime?
+
+  @@index([startedAt])
+}

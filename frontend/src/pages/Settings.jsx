@@ -4,6 +4,7 @@ import api from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import { users as usersApi, backup as backupApi, version as versionApi, integrations as integrationsApi } from "../api/client";
 import { useTheme, THEMES } from "../context/ThemeContext";
+import useScanJob from "../hooks/useScanJob";
 
 // ── Help system ───────────────────────────────────────────────
 
@@ -1028,6 +1029,15 @@ function MailConfig() {
   const [msg, setMsg] = useState(null);
   const [busy, setBusy] = useState(null); // "save" | "connect" | "disconnect" | "scan"
   const [scanResult, setScanResult] = useState(null);
+  const [scanJobId, setScanJobId] = useState(null);
+  // The scan runs on the server; follow it here until it ends
+  const scanJob = useScanJob(scanJobId, (j) => {
+    setScanJobId(null);
+    setBusy(null);
+    if (j.status === "failed") setMsg({ type: "error", text: j.message || "Scan failed" });
+    else setScanResult(j);
+    load();
+  });
 
   async function load() {
     const r = await api.get("/config");
@@ -1112,11 +1122,12 @@ function MailConfig() {
     setBusy("scan"); setMsg(null); setScanResult(null);
     try {
       const r = await integrationsApi.mailScan();
-      setScanResult(r);
-      await load();
+      setScanJobId(r.jobId);
     } catch (err) {
+      if (err.response?.status === 409 && err.response.data?.jobId) { setScanJobId(err.response.data.jobId); return; }
       setMsg({ type: "error", text: err.response?.data?.error || "Scan failed" });
-    } finally { setBusy(null); }
+      setBusy(null);
+    }
   }
 
   if (!cfg) return <p style={{ color: "rgba(255,255,255,0.4)", fontSize: 14 }}>Loading…</p>;
@@ -1152,14 +1163,23 @@ function MailConfig() {
         )}
       </div>
 
+      {scanJob && scanJob.status === "running" && (
+        <div style={{ marginBottom: 18, padding: "12px 14px", borderRadius: 10, fontSize: 13, lineHeight: 1.6, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)" }}>
+          <strong>Scanning…</strong>{" "}
+          {scanJob.total ? `${scanJob.processed} of ${scanJob.total} documents read, ${scanJob.remaining} to go` : (scanJob.phase || "starting")}
+          {scanJob.failed ? `, ${scanJob.failed} failed` : ""}.{" "}
+          <a href="/scans" style={{ color: "#a5b4fc" }}>Follow on the Scan status page →</a>
+        </div>
+      )}
+
       {scanResult && (
         <div style={{ marginBottom: 18, padding: "12px 14px", borderRadius: 10, fontSize: 13, lineHeight: 1.6, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)" }}>
           <strong>Scan finished:</strong> {scanResult.created} new document{scanResult.created === 1 ? "" : "s"}, {scanResult.linked} linked automatically, {scanResult.skipped} already seen{scanResult.failed ? `, ${scanResult.failed} could not be read` : ""}.
           {scanResult.created > 0 && <> <a href="/receipts" style={{ color: "#a5b4fc" }}>Review on the Receipts page →</a></>}
           {scanResult.errors?.length > 0 && (
             <ul style={{ margin: "8px 0 0", paddingLeft: 18, color: "rgba(255,255,255,0.5)", fontSize: 12 }}>
-              {scanResult.errors.slice(0, 5).map((e, i) => <li key={i}>{e}</li>)}
-              {scanResult.errors.length > 5 && <li>…and {scanResult.errors.length - 5} more</li>}
+              {scanResult.errors.slice(0, 5).map((e, i) => <li key={i}>{e.item ? `${e.item}: ` : ""}{e.message}</li>)}
+              {scanResult.errors.length > 5 && <li>…and {scanResult.errors.length - 5} more — <a href="/scans" style={{ color: "#a5b4fc" }}>see all on Scan status</a></li>}
             </ul>
           )}
         </div>

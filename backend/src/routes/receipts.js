@@ -5,6 +5,7 @@ const fs = require("fs");
 const { PrismaClient } = require("@prisma/client");
 const { extractFromFile, findMatches } = require("../services/receipts");
 const { recalculateBalance } = require("../services/accountBalance");
+const jobs = require("../services/scanJobs");
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -56,26 +57,30 @@ router.get("/:id/image", async (req, res) => {
   res.type(receipt.mimeType).sendFile(file);
 });
 
-// POST /receipts — upload a document, read it, and look for the transaction it
-// belongs to. Nothing is linked or created here; the response is a proposal.
-router.post("/", upload.single("file"), async (req, res) => {
-  if (!req.file) return res.status(400).json({ error: "An image or PDF file is required" });
+const isDocument = (mime) => /^image\//.test(mime) || mime === "application/pdf";
 
+// A batch takes every file and reports the unreadable ones on its job, rather
+// than refusing the whole request over one wrong file type.
+const batchUpload = multer({ dest: RECEIPT_DIR, limits: { fileSize: 15 * 1024 * 1024, files: 100 } });
+
+// Read one stored upload and record it as a PENDING receipt. Throws with the
+// reason when it cannot be read; the file is then removed, since an upload is
+// worthless without its values.
+async function readUpload(file) {
   let extracted;
   try {
-    extracted = await extractFromFile(fs.readFileSync(req.file.path), req.file.mimetype);
+    if (!isDocument(file.mimetype)) throw new Error("Not an image or a PDF");
+    extracted = await extractFromFile(fs.readFileSync(file.path), file.mimetype);
   } catch (err) {
-    // The upload is worthless without extraction, so do not keep the file
-    try { fs.unlinkSync(req.file.path); } catch {}
-    return res.status(400).json({ error: err.message });
+    try { fs.unlinkSync(file.path); } catch {}
+    throw err;
   }
-
   const receipt = await prisma.receipt.create({
     data: {
-      filename: req.file.originalname,
-      storedName: path.basename(req.file.path),
-      mimeType: req.file.mimetype,
-      size: req.file.size,
+      filename: file.originalname,
+      storedName: path.basename(file.path),
+      mimeType: file.mimetype,
+      size: file.size,
       merchant: extracted.merchant,
       date: extracted.date,
       amount: extracted.amount,
@@ -85,9 +90,64 @@ router.post("/", upload.single("file"), async (req, res) => {
       status: "PENDING",
     },
   });
+  return { receipt, extracted };
+}
 
-  const matches = await findMatches(extracted);
-  res.status(201).json({ receipt, extracted, matches });
+// POST /receipts — upload a document, read it, and look for the transaction it
+// belongs to. Nothing is linked or created here; the response is a proposal.
+// Recorded as a one-document job so it shows up on the Scan status page.
+router.post("/", upload.single("file"), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: "An image or PDF file is required" });
+
+  const job = await jobs.start({ kind: "upload", total: 1, phase: "Reading documents" });
+  await jobs.update(job.id, { current: req.file.originalname });
+  try {
+    const { receipt, extracted } = await readUpload(req.file);
+    await jobs.update(job.id, { inc: { processed: 1, created: 1 } });
+    await jobs.finish(job.id, { message: `Read ${req.file.originalname}` });
+    const matches = await findMatches(extracted);
+    res.status(201).json({ receipt, extracted, matches });
+  } catch (err) {
+    await jobs.addError(job.id, req.file.originalname, err.message);
+    await jobs.update(job.id, { inc: { processed: 1 } });
+    await jobs.finish(job.id, { status: "failed", message: err.message });
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// POST /receipts/batch — several documents at once. The files are stored and the
+// request returns a job id straight away; they are read one by one in the
+// background, so the browser can leave the page. Follow it on GET /scan-jobs/:id.
+router.post("/batch", batchUpload.array("files", 100), async (req, res) => {
+  const files = req.files || [];
+  if (!files.length) return res.status(400).json({ error: "Choose at least one image or PDF" });
+
+  const job = await jobs.start({ kind: "upload", total: files.length, phase: "Reading documents" });
+  res.status(202).json({ jobId: job.id, total: files.length });
+
+  (async () => {
+    for (const [index, file] of files.entries()) {
+      if (jobs.isCancelled(job.id)) {
+        // Files not read yet are not kept
+        files.slice(index).forEach((f) => { try { fs.unlinkSync(f.path); } catch {} });
+        break;
+      }
+      await jobs.update(job.id, { current: file.originalname });
+      try {
+        await readUpload(file);
+        await jobs.update(job.id, { inc: { processed: 1, created: 1 } });
+      } catch (err) {
+        await jobs.addError(job.id, file.originalname, err.message);
+        await jobs.update(job.id, { inc: { processed: 1 } });
+      }
+    }
+    const done = await jobs.get(job.id);
+    const summary = `read ${done.created} of ${done.total}${done.failed ? `, ${done.failed} failed` : ""}`;
+    await jobs.finish(job.id, {
+      status: done.created === 0 && done.failed > 0 && !jobs.isCancelled(job.id) ? "failed" : undefined,
+      message: jobs.isCancelled(job.id) ? `Stopped — ${summary}` : summary.charAt(0).toUpperCase() + summary.slice(1),
+    });
+  })().catch((err) => jobs.finish(job.id, { status: "failed", message: err.message }));
 });
 
 // GET /receipts/search-transactions?q= — find a transaction to link by hand when

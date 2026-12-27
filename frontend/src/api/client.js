@@ -122,6 +122,12 @@ export const receipts = {
     form.append("file", file);
     return api.post("/receipts", form).then((r) => r.data);
   },
+  // Several files: stored now, read in the background — returns { jobId, total }
+  uploadBatch: (files) => {
+    const form = new FormData();
+    files.forEach((f) => form.append("files", f));
+    return api.post("/receipts/batch", form).then((r) => r.data);
+  },
   // Fetched as a blob rather than used as an <img src>: every route sits behind
   // JWT auth, and an img tag cannot send the Authorization header.
   image: (id) =>
@@ -216,6 +222,13 @@ export const integrations = {
   mailConnect: () => api.get("/integrations/mail/connect").then((r) => r.data),
   mailDisconnect: () => api.post("/integrations/mail/disconnect").then((r) => r.data),
   mailScan: () => api.post("/integrations/mail/scan").then((r) => r.data),
+};
+
+export const scanJobs = {
+  list: (limit) => api.get("/scan-jobs", { params: { limit } }).then((r) => r.data),
+  get: (id) => api.get("/scan-jobs/" + id).then((r) => r.data),
+  cancel: (id) => api.post("/scan-jobs/" + id + "/cancel").then((r) => r.data),
+  clear: () => api.delete("/scan-jobs").then((r) => r.data),
 };
 
 export const version = {

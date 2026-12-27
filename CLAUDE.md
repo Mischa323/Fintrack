@@ -28,12 +28,13 @@ backend/
   src/routes/                   # auth, accounts, transactions, categories,
                                 #   recurring, import, stats, goals, backup,
                                 #   users, config, version, receipts,
-                                #   integrations (mailbox OAuth + scan)
+                                #   integrations (mailbox OAuth + scan), scanJobs
   src/services/                 # backupService, recurringService, jwtSecret,
                                 #   receipts, msGraph, mailScan, ...
 frontend/
   src/pages/                    # Dashboard, Accounts, Transactions, Categories,
-                                #   Recurring, Goals, Loans, Import, Settings, Login
+                                #   Recurring, Goals, Loans, Receipts, ScanStatus,
+                                #   Import, Settings, Login
   src/api/client.js             # axios API client
   nginx-spa.conf                # serves the SPA AND proxies /api to the backend
 nginx/nginx.conf                # legacy standalone proxy (3-service compose only)
@@ -90,7 +91,7 @@ To actually get Watchtower auto-updates, images must be published (GitHub Action
 
 `backend/package.json` `version` is the **single source of truth** — bump it on
 every meaningful change (keep `frontend/package.json` in sync for tidiness).
-Currently **1.36.0**.
+Currently **1.37.0**.
 
 - `GET /version` → `{ version, buildTime }` (authenticated)
 - `GET /version/check` → compares against the `version` in `backend/package.json`
@@ -373,6 +374,38 @@ create-transaction and dismiss all work unchanged on the Receipts page.
   next scan re-import the same attachment from within the look-back window.
 - `/config` never returns the client secret or refresh token — only
   `hasMsGraphClientSecret` / `mailConnected`; a blank secret on PUT keeps the old.
+
+## Scan status page (v1.37.0)
+
+Mailbox scans and receipt uploads are tracked as **`ScanJob`** rows (kind
+`mail`|`upload`, trigger `manual`|`scheduled`, status `running`|`done`|`failed`|
+`cancelled`|`interrupted`, total/processed/created/linked/skipped/failed, current
+item, phase, `errors` JSON `[{item, message, at}]`, capped at 200). Page
+`ScanStatus.jsx` at `/scans` (nav "Scan status") shows running jobs live (progress
+bar, "X of Y · N to go", ETA, current document, errors) and a history with
+expandable errors. `services/scanJobs.js` is the only writer; `routes/scanJobs.js`
+serves `GET /scan-jobs[/:id]`, `POST /scan-jobs/:id/cancel`, `DELETE /scan-jobs`
+(clears finished history; 100 kept anyway).
+
+- **Both scans run in the background now.** `POST /integrations/mail/scan`
+  returns `202 { jobId }` (409 with the running job's id if one is already going
+  — one mail scan at a time, also against the cron); `POST /receipts/batch`
+  (`files[]`, up to 100) stores the files, returns `202 { jobId }` and reads them
+  one by one, so the browser can leave. A single upload stays synchronous
+  (`POST /receipts`, goes straight to review) but is recorded as a 1-item job.
+  The frontend follows a job with `hooks/useScanJob.js` (polls 1.5s).
+- **The mail scan counts before it reads**, so the total is known: phase 1 lists
+  every candidate mail's attachments as metadata only (no `contentBytes`) and
+  drops already-seen `externalId`s in one query; phase 2 downloads each
+  (`getAttachmentContent`) and reads it. `listCandidateMessages` follows
+  `@odata.nextLink` (cap 1000) — it used to stop at the first 25 mails.
+- A batch accepts any file and reports a wrong type per file on the job instead
+  of failing the whole request.
+- **Cancel** is an in-memory flag checked between documents (what was read is
+  kept). A job still `running` at startup is marked `interrupted`
+  (`markInterrupted()` before `listen`).
+- Attachments that failed are not stored, so they are retried — and reported
+  again — on every scan.
 
 ## SMB backups with a login (v1.35.0)
 
