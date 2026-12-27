@@ -4,9 +4,10 @@ const { generateJson, unwrap } = require("./ollama");
 const prisma = new PrismaClient();
 
 // Suggests a category and a readable merchant name for imported transactions,
-// using an Ollama instance the user runs themselves. Nothing is sent anywhere
-// else, and nothing is applied without confirmation — a small local model is
-// good at tidying names but only roughly right about categories.
+// using the configured model: an Ollama instance the user runs themselves (nothing
+// leaves their network) or an OpenAI-compatible provider they chose. Nothing is
+// applied without confirmation — a small local model is good at tidying names
+// but only roughly right about categories.
 
 const DEFAULT_URL = "http://host.docker.internal:11434";
 const BATCH_SIZE = 20;
@@ -24,26 +25,78 @@ function normaliseUrl(value) {
   return url.replace(/\/+$/, "");
 }
 
+const DEFAULT_OPENAI_URL = "https://api.openai.com/v1";
+
+// An OpenAI-compatible base URL is used as given (https stays https, unlike
+// Ollama), minus stray whitespace and a trailing slash.
+function normaliseOpenAiUrl(value) {
+  let url = String(value || "").trim().replace(/\s+/g, "");
+  if (!url) return DEFAULT_OPENAI_URL;
+  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+  return url.replace(/\/+$/, "");
+}
+
 async function getConfig() {
   const settings = await prisma.settings.upsert({
     where: { id: "singleton" },
     update: {},
     create: { id: "singleton" },
   });
+  const provider = settings.aiProvider === "openai" ? "openai" : "ollama";
   return {
-    url: normaliseUrl(settings.aiUrl),
+    provider,
+    url: provider === "openai" ? normaliseOpenAiUrl(settings.aiOpenaiUrl) : normaliseUrl(settings.aiUrl),
+    apiKey: provider === "openai" ? settings.aiApiKey || null : null,
     model: settings.aiModel || null,
-    // Images need their own model; the text model stays authoritative for
-    // everything else. Falls back to the text model only if none is set.
-    visionModel: settings.aiVisionModel || null,
+    // Images need their own model on Ollama, where text and vision models are
+    // separate downloads. Hosted models usually read images themselves, so for
+    // an OpenAI-compatible provider the text model is used when none is set.
+    visionModel: settings.aiVisionModel || (provider === "openai" ? settings.aiModel || null : null),
     language: (settings.aiLanguage || "").trim() || null,
   };
 }
 
-// Lists the models the configured Ollama has, which doubles as a reachability
-// check — the usual failure is the container not being able to see the host.
+// The model list an OpenAI-compatible /models returns mixes in embedding,
+// speech and image-generation models that cannot answer a prompt.
+const NON_CHAT_MODEL = /embed|whisper|tts|dall-e|davinci|babbage|moderation|transcribe|realtime|audio|gpt-image|sora|search|rerank/i;
+
+async function checkOpenAiConnection({ url, apiKey, model }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(`${url}/models`, {
+      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      signal: controller.signal,
+    });
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(apiKey ? "the API key was rejected" : "an API key is required");
+    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    const models = (data.data || data.models || [])
+      .map((m) => m.id || m.name)
+      .filter((id) => id && !NON_CHAT_MODEL.test(id))
+      .sort();
+    // The /models endpoint does not say which models accept images, so the UI
+    // offers every model for both roles (visionModels: null).
+    return { ok: true, provider: "openai", url, model, models, visionModels: null };
+  } catch (err) {
+    const reason = err.name === "AbortError" ? "timed out" : err.message;
+    return {
+      ok: false, provider: "openai", url, model, models: [], visionModels: null,
+      error: `Could not reach the AI provider at ${url} (${reason}).`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Lists the models the configured provider has, which doubles as a reachability
+// check — for Ollama the usual failure is the container not seeing the host.
 async function checkConnection() {
-  const { url, model } = await getConfig();
+  const config = await getConfig();
+  if (config.provider === "openai") return checkOpenAiConnection(config);
+  const { url, model } = config;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
@@ -55,11 +108,12 @@ async function checkConnection() {
     const visionModels = (data.models || [])
       .filter((m) => (m.capabilities || []).includes("vision"))
       .map((m) => m.name);
-    return { ok: true, url, model, models, visionModels };
+    return { ok: true, provider: "ollama", url, model, models, visionModels };
   } catch (err) {
     const reason = err.name === "AbortError" ? "timed out" : err.message;
     return {
       ok: false,
+      provider: "ollama",
       url,
       model,
       models: [],
@@ -172,7 +226,7 @@ function resolveCategory(raw, categories) {
 // Returns one suggestion per transaction that the model answered for. Anything
 // it skipped or answered nonsensically is simply left out rather than guessed.
 async function suggestForTransactions(transactionIds) {
-  const { url, model, language } = await getConfig();
+  const { provider, url, apiKey, model, language } = await getConfig();
   if (!model) throw new Error("No model configured — set one in Settings first");
 
   const transactions = await prisma.transaction.findMany({
@@ -200,7 +254,7 @@ async function suggestForTransactions(transactionIds) {
     let answers;
     try {
       answers = unwrap(
-        await generateJson({ url, model, prompt: buildPrompt(rows, names, language), numPredict: 2000 }),
+        await generateJson({ provider, url, apiKey, model, prompt: buildPrompt(rows, names, language), numPredict: 2000 }),
         "results"
       );
     } catch (err) {
@@ -239,7 +293,7 @@ async function suggestForTransactions(transactionIds) {
 // Imports create a category per name encountered, so lists drift into things like
 // "Renault Megane" and "Simkaart" sitting beside "Transportation".
 async function suggestCategoryMerges() {
-  const { url, model } = await getConfig();
+  const { provider, url, apiKey, model } = await getConfig();
   if (!model) throw new Error("No model configured — set one in Settings first");
 
   const categories = await prisma.category.findMany({
@@ -280,7 +334,7 @@ async function suggestCategoryMerges() {
     'Answer: {"groups":[{"keep":"<broad name from list>","merge":["<specific name from list>"],"why":"<short reason>"}]}',
   ].join("\n");
 
-  const raw = unwrap(await generateJson({ url, model, prompt, numPredict: 1500 }), "groups");
+  const raw = unwrap(await generateJson({ provider, url, apiKey, model, prompt, numPredict: 1500 }), "groups");
 
   const groups = [];
   const used = new Set();

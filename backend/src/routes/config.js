@@ -33,6 +33,10 @@ router.get("/", async (req, res) => {
     aiModel: s.aiModel ?? "",
     aiVisionModel: s.aiVisionModel ?? "",
     aiLanguage: s.aiLanguage ?? "",
+    aiProvider: s.aiProvider === "openai" ? "openai" : "ollama",
+    aiOpenaiUrl: s.aiOpenaiUrl ?? "",
+    // Never the key itself
+    hasAiApiKey: !!s.aiApiKey,
     oidcEnabled: s.oidcEnabled,
     oidcTenantId: s.oidcTenantId ?? "",
     oidcClientId: s.oidcClientId ?? "",
@@ -62,6 +66,7 @@ router.get("/", async (req, res) => {
 router.put("/", async (req, res) => {
   const {
     appName, defaultCurrency, appPort, jwtSecret, transferDetection, aiUrl, aiModel, aiVisionModel, aiLanguage,
+    aiProvider, aiOpenaiUrl, aiApiKey,
     oidcEnabled, oidcTenantId, oidcClientId, oidcClientSecret,
     googleOidcEnabled, googleClientId, googleClientSecret,
     loginBlockEnabled, loginMaxAttempts, loginBlockMinutes,
@@ -80,6 +85,11 @@ router.put("/", async (req, res) => {
   if (aiModel !== undefined) data.aiModel = aiModel || null;
   if (aiVisionModel !== undefined) data.aiVisionModel = aiVisionModel || null;
   if (aiLanguage !== undefined) data.aiLanguage = aiLanguage || null;
+  if (aiProvider !== undefined && ["ollama", "openai"].includes(aiProvider)) data.aiProvider = aiProvider;
+  if (aiOpenaiUrl !== undefined) data.aiOpenaiUrl = aiOpenaiUrl || null;
+  // A blank key keeps the stored one; null clears it explicitly.
+  if (aiApiKey === null) data.aiApiKey = null;
+  else if (aiApiKey !== undefined && aiApiKey !== "") data.aiApiKey = String(aiApiKey).trim();
   if (transferDetection !== undefined && ["off","auto","confirm"].includes(transferDetection)) data.transferDetection = transferDetection;
   if (oidcEnabled !== undefined) data.oidcEnabled = Boolean(oidcEnabled);
   if (oidcTenantId !== undefined) data.oidcTenantId = oidcTenantId || null;

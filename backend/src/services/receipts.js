@@ -121,11 +121,13 @@ async function extractFromImage(base64Image) {
   const config = await getConfig();
   if (!config.visionModel) {
     throw new Error(
-      "No vision model is configured. Set one under Settings → Local AI to read photos; PDFs are read as text and work without one."
+      "No vision model is configured. Set one under Settings → AI to read photos; PDFs are read as text and work without one."
     );
   }
   const parsed = await generateJson({
+    provider: config.provider,
     url: config.url,
+    apiKey: config.apiKey,
     model: config.visionModel,
     prompt: buildPrompt(config.language, false),
     images: [base64Image],
@@ -163,7 +165,9 @@ async function extractFromPdf(buffer) {
 
   const config = await getConfig();
   const parsed = await generateJson({
+    provider: config.provider,
     url: config.url,
+    apiKey: config.apiKey,
     model: config.model,
     prompt: [
       buildPrompt(config.language, true),

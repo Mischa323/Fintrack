@@ -766,15 +766,27 @@ function DiagnosticsAccess() {
   );
 }
 
-// ── Local AI (Ollama) ─────────────────────────────────────────
+// ── AI model (Ollama or an OpenAI-compatible provider) ───────
+const OPENAI_PRESETS = [
+  { label: "OpenAI", url: "https://api.openai.com/v1" },
+  { label: "OpenRouter", url: "https://openrouter.ai/api/v1" },
+  { label: "Groq", url: "https://api.groq.com/openai/v1" },
+  { label: "Mistral", url: "https://api.mistral.ai/v1" },
+];
+
 function AiConfig() {
-  const [config, setConfig] = useState({ aiUrl: "", aiModel: "", aiVisionModel: "", aiLanguage: "" });
+  const [config, setConfig] = useState({
+    aiProvider: "ollama", aiUrl: "", aiOpenaiUrl: "", aiModel: "", aiVisionModel: "", aiLanguage: "", hasAiApiKey: false,
+  });
+  const [apiKey, setApiKey] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [status, setStatus] = useState(null);
   const [testing, setTesting] = useState(false);
   const [msg, setMsg] = useState(null);
 
   const LANGUAGES = ["Dutch", "English", "German", "French", "Spanish", "Italian"];
+  const isOpenAi = config.aiProvider === "openai";
+  const set = (k, v) => setConfig((c) => ({ ...c, [k]: v }));
 
   const check = () => {
     setTesting(true);
@@ -784,19 +796,37 @@ function AiConfig() {
       .finally(() => setTesting(false));
   };
 
-  useEffect(() => {
-    api.get("/config").then((r) => {
-      setConfig({ aiUrl: r.data.aiUrl ?? "", aiModel: r.data.aiModel ?? "", aiVisionModel: r.data.aiVisionModel ?? "", aiLanguage: r.data.aiLanguage ?? "" });
-      setLoaded(true);
-      check();
+  const load = () => api.get("/config").then((r) => {
+    setConfig({
+      aiProvider: r.data.aiProvider || "ollama",
+      aiUrl: r.data.aiUrl ?? "",
+      aiOpenaiUrl: r.data.aiOpenaiUrl ?? "",
+      aiModel: r.data.aiModel ?? "",
+      aiVisionModel: r.data.aiVisionModel ?? "",
+      aiLanguage: r.data.aiLanguage ?? "",
+      hasAiApiKey: !!r.data.hasAiApiKey,
     });
-  }, []);
+    setLoaded(true);
+  });
+
+  useEffect(() => { load().then(check); }, []);
 
   const save = async (e) => {
-    e.preventDefault();
+    e?.preventDefault();
     setMsg(null);
     try {
-      await api.put("/config", { aiUrl: config.aiUrl, aiModel: config.aiModel, aiVisionModel: config.aiVisionModel, aiLanguage: config.aiLanguage });
+      await api.put("/config", {
+        aiProvider: config.aiProvider,
+        aiUrl: config.aiUrl,
+        aiOpenaiUrl: config.aiOpenaiUrl,
+        aiModel: config.aiModel,
+        aiVisionModel: config.aiVisionModel,
+        aiLanguage: config.aiLanguage,
+        // Blank keeps the stored key
+        aiApiKey: apiKey || undefined,
+      });
+      setApiKey("");
+      await load();
       setMsg({ type: "success", text: "Saved" });
       check();
     } catch (err) {
@@ -804,99 +834,149 @@ function AiConfig() {
     }
   };
 
+  const removeKey = async () => {
+    if (!confirm("Remove the stored API key?")) return;
+    await api.put("/config", { aiApiKey: null });
+    await load();
+    check();
+  };
+
+  // Switching provider changes which address and models apply. Models of one
+  // provider mean nothing to the other, so they are cleared; save to apply.
+  const switchProvider = (provider) => {
+    if (provider === config.aiProvider) return;
+    setConfig((c) => ({ ...c, aiProvider: provider, aiModel: "", aiVisionModel: "" }));
+    setStatus(null);
+    setMsg({ type: "info", text: "Save to switch, then pick the models." });
+  };
+
   if (!loaded) return <p style={{ color: "rgba(255,255,255,0.4)", fontSize: 14 }}>Loading…</p>;
+
+  // Status describes the saved provider; while a switch is unsaved, say so
+  const statusIsCurrent = status && (status.provider || "ollama") === config.aiProvider;
+  const models = statusIsCurrent ? status.models || [] : [];
+  // OpenAI-compatible /models does not say which accept images: offer them all
+  const visionModels = statusIsCurrent ? (status.visionModels ?? status.models ?? []) : [];
+
+  const providerBtn = (id, label) => {
+    const active = config.aiProvider === id;
+    return (
+      <button type="button" onClick={() => switchProvider(id)} style={{
+        flex: 1, padding: "10px 14px", borderRadius: 10, fontSize: 13, cursor: "pointer", textAlign: "left",
+        border: active ? "1px solid rgba(129,140,248,0.6)" : "1px solid rgba(255,255,255,0.1)",
+        background: active ? "rgba(99,102,241,0.15)" : "rgba(255,255,255,0.03)",
+        color: active ? "#c7d2fe" : "rgba(255,255,255,0.6)",
+      }}>
+        <div style={{ fontWeight: 600 }}>{label}</div>
+        <div style={{ fontSize: 12, opacity: 0.75, marginTop: 2 }}>
+          {id === "ollama" ? "Runs on your own machine — nothing leaves your network" : "OpenAI, OpenRouter, Groq, Mistral, LM Studio…"}
+        </div>
+      </button>
+    );
+  };
+
+  const modelPicker = (key, list, emptyLabel, placeholder) => (
+    list.length > 0 ? (
+      <select className="glass-input" style={inp} value={config[key]} onChange={(e) => set(key, e.target.value)}>
+        <option value="">{emptyLabel}</option>
+        {config[key] && !list.includes(config[key]) && <option value={config[key]}>{config[key]}</option>}
+        {list.map((m) => <option key={m} value={m}>{m}</option>)}
+      </select>
+    ) : (
+      <input className="glass-input" style={inp} value={config[key]} onChange={(e) => set(key, e.target.value)} placeholder={placeholder} />
+    )
+  );
 
   return (
     <form onSubmit={save}>
       <p style={{ color: "rgba(255,255,255,0.5)", fontSize: 14, margin: "0 0 16px", lineHeight: 1.7 }}>
-        Point FinTrack at an Ollama you run yourself to suggest categories and tidy up imported
-        transaction names. Your transactions are sent only to that address — never to a third party.
-        Suggestions are always shown for review before anything changes.
+        The model FinTrack uses to suggest categories, tidy up imported transaction names and read
+        receipts and invoices. Suggestions are always shown for review before anything changes.
       </p>
 
       <Alert type={msg?.type} message={msg?.text} />
 
-      <Field label="Ollama address">
-        <input
-          className="glass-input" style={inp}
-          value={config.aiUrl}
-          onChange={(e) => setConfig((c) => ({ ...c, aiUrl: e.target.value }))}
-          placeholder="http://host.docker.internal:11434"
-        />
-      </Field>
+      <div style={{ display: "flex", gap: 10, marginBottom: 16, flexWrap: "wrap" }}>
+        {providerBtn("ollama", "Ollama (local)")}
+        {providerBtn("openai", "OpenAI-compatible API")}
+      </div>
+
+      {isOpenAi ? (
+        <>
+          <div style={{
+            marginBottom: 14, padding: "10px 12px", borderRadius: 10, fontSize: 12, lineHeight: 1.6,
+            background: "rgba(251,191,36,0.08)", border: "1px solid rgba(251,191,36,0.25)", color: "#fbbf24",
+          }}>
+            With a hosted provider, the transactions you ask it to label and the receipts and invoices it reads
+            are sent to that provider. Choose Ollama to keep everything on your own network.
+          </div>
+          <Field label="API base URL">
+            <input className="glass-input" style={inp} value={config.aiOpenaiUrl} onChange={(e) => set("aiOpenaiUrl", e.target.value)} placeholder="https://api.openai.com/v1" />
+          </Field>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", margin: "-4px 0 12px" }}>
+            {OPENAI_PRESETS.map((p) => (
+              <button key={p.label} type="button" className="glass-btn glass-btn-ghost" style={{ padding: "3px 10px", fontSize: 12 }}
+                onClick={() => set("aiOpenaiUrl", p.url)}>{p.label}</button>
+            ))}
+          </div>
+          <Field label={`API key${config.hasAiApiKey ? " (leave blank to keep current)" : ""}`}>
+            <input className="glass-input" style={inp} type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)}
+              placeholder={config.hasAiApiKey ? "••••••••" : "sk-…  (leave empty for a local server without a key)"} autoComplete="new-password" />
+          </Field>
+          {config.hasAiApiKey && (
+            <button type="button" className="glass-btn glass-btn-ghost" style={{ padding: "3px 10px", fontSize: 12, margin: "-4px 0 12px" }} onClick={removeKey}>
+              Remove stored key
+            </button>
+          )}
+        </>
+      ) : (
+        <Field label="Ollama address">
+          <input className="glass-input" style={inp} value={config.aiUrl} onChange={(e) => set("aiUrl", e.target.value)} placeholder="http://host.docker.internal:11434" />
+        </Field>
+      )}
 
       {/* Two models, side by side, each captioned with what it actually does */}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, marginTop: 4 }}>
         <div>
           <div style={labelStyle}>Text model</div>
-          {status?.models?.length > 0 ? (
-            <select
-              className="glass-input" style={inp}
-              value={config.aiModel}
-              onChange={(e) => setConfig((c) => ({ ...c, aiModel: e.target.value }))}
-            >
-              <option value="">Select a model…</option>
-              {status.models.map((m) => <option key={m} value={m}>{m}</option>)}
-            </select>
-          ) : (
-            <input
-              className="glass-input" style={inp}
-              value={config.aiModel}
-              onChange={(e) => setConfig((c) => ({ ...c, aiModel: e.target.value }))}
-              placeholder="llama3.2 or qwen2.5"
-            />
-          )}
+          {modelPicker("aiModel", models, "Select a model…", isOpenAi ? "gpt-4o-mini" : "llama3.2 or qwen2.5")}
           <div style={{ fontSize: 12, color: "rgba(255,255,255,0.4)", marginTop: 6, lineHeight: 1.6 }}>
             Used for <strong style={{ color: "rgba(255,255,255,0.6)" }}>category suggestions</strong>,
             tidying transaction names, and reading <strong style={{ color: "rgba(255,255,255,0.6)" }}>PDF</strong> invoices and payslips.
-            An ordinary text model — not a coder or vision model.
+            {!isOpenAi && " An ordinary text model — not a coder or vision model."}
           </div>
         </div>
 
         <div>
           <div style={labelStyle}>Vision model</div>
-          {status?.visionModels?.length > 0 ? (
-            <select
-              className="glass-input" style={inp}
-              value={config.aiVisionModel}
-              onChange={(e) => setConfig((c) => ({ ...c, aiVisionModel: e.target.value }))}
-            >
-              <option value="">None</option>
-              {status.visionModels.map((m) => <option key={m} value={m}>{m}</option>)}
-            </select>
-          ) : (
-            <input
-              className="glass-input" style={inp}
-              value={config.aiVisionModel}
-              onChange={(e) => setConfig((c) => ({ ...c, aiVisionModel: e.target.value }))}
-              placeholder="qwen3-vl"
-            />
-          )}
+          {modelPicker("aiVisionModel", visionModels, isOpenAi ? "Same as text model" : "None", isOpenAi ? "same as text model" : "qwen3-vl")}
           <div style={{ fontSize: 12, color: "rgba(255,255,255,0.4)", marginTop: 6, lineHeight: 1.6 }}>
             Used only for <strong style={{ color: "rgba(255,255,255,0.6)" }}>photographed</strong> receipts.
-            Leave empty if you only upload PDFs. Must be able to read images (e.g. qwen3-vl).
+            {isOpenAi
+              ? " Leave on the text model if it reads images (gpt-4o, gpt-4.1, gpt-5 and most current models do)."
+              : " Leave empty if you only upload PDFs. Must be able to read images (e.g. qwen3-vl)."}
           </div>
         </div>
       </div>
 
-      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.35)", lineHeight: 1.7, margin: "12px 0 16px" }}>
-        They are kept separate on purpose: a vision model reasons until it runs out of budget on a
-        long document, where the text model returns the right figures in a second.
-        {status?.ok && status.visionModels?.length === 0 && (
-          <span style={{ color: "#fbbf24" }}> None of your models can read images — pull one to scan photos, e.g. <code>ollama pull qwen3-vl:8b</code>.</span>
-        )}
-      </div>
+      {!isOpenAi && (
+        <div style={{ fontSize: 12, color: "rgba(255,255,255,0.35)", lineHeight: 1.7, margin: "12px 0 16px" }}>
+          They are kept separate on purpose: a vision model reasons until it runs out of budget on a
+          long document, where the text model returns the right figures in a second.
+          {statusIsCurrent && status.ok && status.visionModels?.length === 0 && (
+            <span style={{ color: "#fbbf24" }}> None of your models can read images — pull one to scan photos, e.g. <code>ollama pull qwen3-vl:8b</code>.</span>
+          )}
+        </div>
+      )}
 
-      <Field label="Transaction language">
-        <select
-          className="glass-input" style={inp}
-          value={config.aiLanguage}
-          onChange={(e) => setConfig((c) => ({ ...c, aiLanguage: e.target.value }))}
-        >
-          <option value="">Auto-detect (any language)</option>
-          {LANGUAGES.map((l) => <option key={l} value={l}>{l}</option>)}
-        </select>
-      </Field>
+      <div style={{ marginTop: isOpenAi ? 14 : 0 }}>
+        <Field label="Transaction language">
+          <select className="glass-input" style={inp} value={config.aiLanguage} onChange={(e) => set("aiLanguage", e.target.value)}>
+            <option value="">Auto-detect (any language)</option>
+            {LANGUAGES.map((l) => <option key={l} value={l}>{l}</option>)}
+          </select>
+        </Field>
+      </div>
       <div style={{ fontSize: 12, color: "rgba(255,255,255,0.35)", lineHeight: 1.7, margin: "6px 0 16px" }}>
         A hint about the language your transactions are usually in. Auto-detect handles a mix — a
         Dutch account with German or French purchases works fine either way. Merchant names are
@@ -905,28 +985,30 @@ function AiConfig() {
 
       <div style={{
         marginTop: 6, marginBottom: 16, padding: "12px 14px", borderRadius: 10, fontSize: 13, lineHeight: 1.6,
-        background: status?.ok ? "rgba(52,211,153,0.1)" : "rgba(251,191,36,0.08)",
-        border: `1px solid ${status?.ok ? "rgba(52,211,153,0.3)" : "rgba(251,191,36,0.25)"}`,
-        color: status?.ok ? "#34d399" : "#fbbf24",
+        background: statusIsCurrent && status.ok ? "rgba(52,211,153,0.1)" : "rgba(251,191,36,0.08)",
+        border: `1px solid ${statusIsCurrent && status.ok ? "rgba(52,211,153,0.3)" : "rgba(251,191,36,0.25)"}`,
+        color: statusIsCurrent && status.ok ? "#34d399" : "#fbbf24",
       }}>
         {testing
           ? "Checking…"
-          : status?.ok
-            ? `Connected — ${status.models.length} model${status.models.length === 1 ? "" : "s"} available`
-            : status?.error || "Not configured yet"}
+          : !statusIsCurrent
+            ? "Save to connect to the selected provider"
+            : status.ok
+              ? `Connected — ${status.models.length} model${status.models.length === 1 ? "" : "s"} available`
+              : status.error || "Not configured yet"}
       </div>
 
-      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.35)", lineHeight: 1.7, marginBottom: 16 }}>
-        FinTrack runs in a container, so <code>localhost</code> means the container itself, not your PC.
-        Use <code>http://host.docker.internal:11434</code>, or your machine's LAN address such as{" "}
-        <code>http://192.168.1.20:11434</code>. Ollama must accept connections from outside localhost —
-        set <code>OLLAMA_HOST=0.0.0.0</code> if the address refuses.
-      </div>
+      {!isOpenAi && (
+        <div style={{ fontSize: 12, color: "rgba(255,255,255,0.35)", lineHeight: 1.7, marginBottom: 16 }}>
+          FinTrack runs in a container, so <code>localhost</code> means the container itself, not your PC.
+          Use <code>http://host.docker.internal:11434</code>, or your machine's LAN address such as{" "}
+          <code>http://192.168.1.20:11434</code>. Ollama must accept connections from outside localhost —
+          set <code>OLLAMA_HOST=0.0.0.0</code> if the address refuses.
+        </div>
+      )}
 
       <div style={{ display: "flex", gap: 10 }}>
-        <button type="submit" className="glass-btn glass-btn-primary" style={{ padding: "9px 20px" }}>
-          Save
-        </button>
+        <button type="submit" className="glass-btn glass-btn-primary" style={{ padding: "9px 20px" }}>Save</button>
         <button type="button" className="glass-btn glass-btn-ghost" style={{ padding: "9px 20px" }} onClick={check} disabled={testing}>
           {testing ? "Testing…" : "Test connection"}
         </button>
@@ -1045,7 +1127,7 @@ function MailConfig() {
     <form onSubmit={save}>
       <p style={{ color: "rgba(255,255,255,0.5)", fontSize: 14, margin: "0 0 16px", lineHeight: 1.7 }}>
         Pull invoices and receipts straight from a Microsoft 365 / Outlook mailbox. PDF and image
-        attachments are read with your local AI (Settings → Local AI) and land on the{" "}
+        attachments are read with your AI model (Settings → AI) and land on the{" "}
         <strong style={{ color: "rgba(255,255,255,0.7)" }}>Receipts</strong> page, where they are matched to
         transactions. Strong, unambiguous matches are linked automatically; the rest wait for you.
       </p>
@@ -1405,7 +1487,7 @@ const NAV_TABS = [
   { id: "security",   label: "Security",   icon: "🔐" },
   { id: "users",      label: "Users",      icon: "👥", adminOnly: true },
   { id: "server",     label: "Server",     icon: "⚙",  adminOnly: true },
-  { id: "ai",         label: "Local AI",   icon: "✨", adminOnly: true },
+  { id: "ai",         label: "AI",         icon: "✨", adminOnly: true },
   { id: "mail",       label: "Mailbox",    icon: "📧", adminOnly: true },
   { id: "sso",        label: "SSO",        icon: "🔑", adminOnly: true },
   { id: "backups",    label: "Backups",    icon: "💾", adminOnly: true },
@@ -1569,7 +1651,7 @@ export default function Settings() {
 
         {isAdmin && activeTab === "ai" && (
           <>
-            <SectionTitle>Local AI (Ollama)</SectionTitle>
+            <SectionTitle>AI model</SectionTitle>
             <AiConfig />
           </>
         )}
