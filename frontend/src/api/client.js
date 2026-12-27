@@ -169,6 +169,9 @@ export const holdings = {
 export const ai = {
   status: () => api.get("/ai/status").then((r) => r.data),
   suggest: (ids) => api.post("/ai/suggest", { ids }).then((r) => r.data),
+  // Runs on the server; returns { jobId } — follow it on /scan-jobs/:id
+  suggestInBackground: (ids) => api.post("/ai/suggest", { ids, background: true }).then((r) => r.data),
+  suggestResult: (jobId) => api.get("/ai/suggest/" + jobId).then((r) => r.data),
   apply: (changes) => api.post("/ai/apply", { changes }).then((r) => r.data),
   suggestCategories: () => api.post("/ai/categories/suggest").then((r) => r.data),
 };
@@ -215,6 +218,8 @@ export const users = {
 export const config = {
   get: () => api.get("/config").then((r) => r.data),
   update: (data) => api.put("/config", data).then((r) => r.data),
+  // Import wizard: { useLast?, last?, defaults? } merged into what is stored
+  importPrefs: (data) => api.patch("/config/import-prefs", data).then((r) => r.data),
 };
 
 export const integrations = {

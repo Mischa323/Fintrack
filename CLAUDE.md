@@ -91,7 +91,7 @@ To actually get Watchtower auto-updates, images must be published (GitHub Action
 
 `backend/package.json` `version` is the **single source of truth** — bump it on
 every meaningful change (keep `frontend/package.json` in sync for tidiness).
-Currently **1.37.1**.
+Currently **1.38.0**.
 
 - `GET /version` → `{ version, buildTime }` (authenticated)
 - `GET /version/check` → compares against the `version` in `backend/package.json`
@@ -413,6 +413,46 @@ serves `GET /scan-jobs[/:id]`, `POST /scan-jobs/:id/cancel`, `DELETE /scan-jobs`
   (`markInterrupted()` before `listen`).
 - Attachments that failed are not stored, so they are retried — and reported
   again — on every scan.
+
+## Import defaults and "back to start" (v1.38.0)
+
+- **Last choices are remembered**: after every import the Import page writes
+  `Settings.importPrefs.last` (`abnAccountId`, `transferMode`, `maybeMapping`)
+  through `PATCH /config/import-prefs` (merges; a section sent as `null` is reset,
+  unknown fields dropped). `GET /config` returns `importPrefs`
+  (`{ useLast, last, defaults }`).
+- **Own defaults**: Settings → **Import** tab (and "☆ Make these my defaults" on
+  the ABN step) sets `useLast:false` + `defaults.abnAccountId`. The default
+  transfer handling *is* `Settings.transferDetection`, moved here from the
+  Server tab (which no longer sends it on save).
+- `startingChoices(cfg)` in `Import.jsx` decides what a new import starts with:
+  last or defaults for the account; `last.transferMode` (only in last mode) →
+  `transferDetection`. An IBAN match on the statement still wins. The Maybe
+  mapping is always taken from `last` (matching data, not a preference), before
+  name matching, and labelled "as last time".
+- **After a successful import the wizard returns to the start screen**
+  (`finished()` in the root), which shows the result banner, per-account lines,
+  transfer candidates and unlinked IBANs — they used to appear on the step
+  itself. Errors still stay on the step.
+
+## AI suggestions in the background (v1.38.0)
+
+`POST /ai/suggest` with 50 transactions outlasted nginx's 300s proxy timeout and
+the user saw **504**. With `background: true` it now returns `202 { jobId }` at
+once and runs as a `ScanJob` of kind `ai` (progress per batch of 20 via
+`suggestForTransactions(ids, { onBatch, isCancelled })`; `failed` counts
+unanswered transactions). The result is kept **in memory** for 6h and fetched
+with `GET /ai/suggest/:jobId` (409 while running, 404 once gone — e.g. after a
+restart). Without the flag the old synchronous call still works.
+
+- The review modal (`AiReviewModal`) follows the job and can be **minimised**;
+  the run's id is kept in localStorage (`hooks/aiJob.js`, `fintrack_ai_job`) so
+  it survives navigation and reloads. `components/BackgroundTasks.jsx`
+  (rendered in `Layout`, z-index under modals) shows bottom-right pills: the AI
+  run (progress → "ready — click to review" → opens
+  `/transactions?aiReview=<jobId>`) and any running mailbox scan / receipt upload
+  (→ Scan status). Applying, Cancel in the review, or × on the pill forgets it.
+- Scan status lists AI runs too ("Suggestions" / "Unanswered", a Review link).
 
 ## SMB backups with a login (v1.35.0)
 

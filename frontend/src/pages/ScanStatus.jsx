@@ -9,6 +9,7 @@ import { formatDuration } from "../hooks/useScanJob";
 const KIND = {
   mail: { icon: "📧", label: "Mailbox scan" },
   upload: { icon: "🧾", label: "Receipt upload" },
+  ai: { icon: "✨", label: "AI suggestions" },
 };
 
 function statusBadge(job) {
@@ -33,9 +34,9 @@ const Badge = ({ job }) => {
 
 function Counts({ job }) {
   const items = [
-    ["New", job.created, "#34d399"],
+    [job.kind === "ai" ? "Suggestions" : "New", job.created, "#34d399"],
     ...(job.kind === "mail" ? [["Linked", job.linked, "#a5b4fc"], ["Already seen", job.skipped, "rgba(255,255,255,0.55)"]] : []),
-    ["Failed", job.failed, job.failed ? "#f87171" : "rgba(255,255,255,0.55)"],
+    [job.kind === "ai" ? "Unanswered" : "Failed", job.failed, job.failed ? "#f87171" : "rgba(255,255,255,0.55)"],
   ];
   return (
     <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: 13 }}>
@@ -92,7 +93,7 @@ function RunningJob({ job, onCancel }) {
         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 6, gap: 12, flexWrap: "wrap" }}>
           <span style={{ color: "rgba(255,255,255,0.75)" }}>
             {counted
-              ? <><strong>{job.processed}</strong> of <strong>{job.total}</strong> documents · <strong>{job.remaining}</strong> to go</>
+              ? <><strong>{job.processed}</strong> of <strong>{job.total}</strong> {job.kind === "ai" ? "transactions" : "documents"} · <strong>{job.remaining}</strong> to go</>
               : job.phase || "Starting…"}
           </span>
           <span style={{ color: "rgba(255,255,255,0.5)" }}>
@@ -137,6 +138,9 @@ function FinishedJob({ job }) {
           <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)" }}>
             {new Date(job.startedAt).toLocaleString()} · took {formatDuration(job.elapsedMs)}
             {job.message && <> · <span style={{ color: job.status === "failed" ? "#fca5a5" : "rgba(255,255,255,0.6)" }}>{job.message}</span></>}
+            {job.kind === "ai" && job.created > 0 && job.status !== "failed" && (
+              <> · <a href={`/transactions?aiReview=${job.id}`} style={{ color: "#a5b4fc" }}>Review</a></>
+            )}
           </div>
         </div>
         <Counts job={job} />
@@ -187,7 +191,7 @@ export default function ScanStatus() {
         <div>
           <h1 style={{ fontSize: 26, fontWeight: 700, margin: 0 }}>Scan status</h1>
           <p style={{ color: "rgba(255,255,255,0.45)", margin: "4px 0 0", fontSize: 14 }}>
-            How far mailbox scans and receipt uploads are, how many documents are left, and what went wrong
+            How far mailbox scans, receipt uploads and AI suggestions are, how much is left, and what went wrong
           </p>
         </div>
         <div style={{ display: "flex", gap: 10 }}>

@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback } from "react";
 import { useSearchParams } from "react-router-dom";
-import { transactions as txApi, accounts as accountsApi, categories as catsApi, ai as aiApi, recurring as recurringApi } from "../api/client";
+import { transactions as txApi, accounts as accountsApi, categories as catsApi, ai as aiApi, recurring as recurringApi, scanJobs as jobsApi } from "../api/client";
+import useScanJob, { formatDuration } from "../hooks/useScanJob";
+import { setAiJob } from "../hooks/aiJob";
 import GlassCard from "../components/GlassCard";
 import { format } from "date-fns";
 
@@ -43,24 +45,49 @@ const labelStyle = { fontSize: 12, color: "rgba(255,255,255,0.5)", fontWeight: 5
 // A small local model is good at tidying merchant names but only roughly right
 // about categories, and it does occasionally invent a word. So every suggestion
 // is shown next to the original and nothing is written until it is confirmed.
-function AiReviewModal({ ids, categories, onClose, onApplied }) {
+//
+// The model runs on the server as a job (a large selection outlasts the proxy's
+// timeout), so the modal can be minimised: the run keeps going, a pill in the
+// corner shows its progress, and clicking it reopens the review here.
+function AiReviewModal({ ids, jobId: resumeId, categories, onClose, onApplied }) {
+  const [jobId, setJobId] = useState(resumeId || null);
   const [state, setState] = useState({ phase: "loading" });
   const [rows, setRows] = useState([]);
   const [applying, setApplying] = useState(false);
 
+  // A new selection starts a run; reopening a minimised one just follows it
   useEffect(() => {
+    if (resumeId || !ids) return;
     let cancelled = false;
-    aiApi.suggest(ids)
+    aiApi.suggestInBackground(ids)
       .then((r) => {
         if (cancelled) return;
-        setRows(r.suggestions.map((s) => ({ ...s, keepName: true, keepCategory: !!s.categoryId })));
-        setState({ phase: "review", failed: r.failed, model: r.model });
+        setJobId(r.jobId);
+        setAiJob({ id: r.jobId, count: ids.length });
       })
-      .catch((e) => {
-        if (!cancelled) setState({ phase: "error", error: e.response?.data?.error || e.message });
-      });
+      .catch((e) => { if (!cancelled) setState({ phase: "error", error: e.response?.data?.error || e.message }); });
     return () => { cancelled = true; };
   }, []);
+
+  const job = useScanJob(state.phase === "loading" ? jobId : null, async (j) => {
+    if (j.status === "failed" || j.status === "interrupted") {
+      setState({ phase: "error", error: j.message || "The model run failed" });
+      return;
+    }
+    try {
+      const r = await aiApi.suggestResult(j.id);
+      setRows(r.suggestions.map((s) => ({ ...s, keepName: true, keepCategory: !!s.categoryId })));
+      setState({ phase: "review", failed: r.failed, model: r.model, stopped: j.status === "cancelled" });
+    } catch (e) {
+      setState({ phase: "error", error: e.response?.data?.error || e.message });
+    }
+  });
+
+  // Minimise: close the modal, keep the run (and the corner pill) going
+  const minimise = () => onClose();
+  // Done with this run: forget it so the pill goes away
+  const finish = () => { setAiJob(null); onClose(); };
+  const stop = () => jobId && jobsApi.cancel(jobId).catch(() => {});
 
   const toggle = (id, field) =>
     setRows((rs) => rs.map((r) => (r.id === id ? { ...r, [field]: !r[field] } : r)));
@@ -85,6 +112,7 @@ function AiReviewModal({ ids, categories, onClose, onApplied }) {
     setApplying(true);
     try {
       const r = await aiApi.apply(changes);
+      setAiJob(null);
       onApplied(`${r.updated} transaction${r.updated === 1 ? "" : "s"} updated`);
     } catch (e) {
       setState({ phase: "error", error: e.response?.data?.error || e.message });
@@ -93,23 +121,44 @@ function AiReviewModal({ ids, categories, onClose, onApplied }) {
   };
 
   return (
-    <div className="modal-overlay" onClick={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal-overlay" onClick={(e) => e.target === e.currentTarget && (state.phase === "loading" ? minimise() : null)}>
       <div className="glass-strong" style={{ width: 940, maxWidth: "96vw", maxHeight: "90vh", padding: 28, display: "flex", flexDirection: "column" }}>
-        <h2 style={{ margin: 0, fontSize: 18 }}>Suggested categories and names</h2>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+          <h2 style={{ margin: 0, fontSize: 18 }}>Suggested categories and names</h2>
+          {state.phase === "loading" && (
+            <button className="glass-btn glass-btn-ghost" style={{ padding: "5px 12px", fontSize: 13 }} onClick={minimise}
+              title="Keep it running in the background; a pill in the corner shows when it is done">
+              — Minimise
+            </button>
+          )}
+        </div>
         <p style={{ margin: "4px 0 0", fontSize: 13, color: "rgba(255,255,255,0.45)", lineHeight: 1.6 }}>
           Generated by your AI model (Settings → AI). Check them before applying:
           small models get most names right but are only roughly right about categories, and can
           occasionally invent a word.
         </p>
 
-        {state.phase === "loading" && (
-          <div style={{ padding: "40px 0", textAlign: "center", color: "rgba(255,255,255,0.4)", fontSize: 14 }}>
-            Asking the model about {ids.length} transaction{ids.length === 1 ? "" : "s"}…
-            <div style={{ fontSize: 12, marginTop: 6, color: "rgba(255,255,255,0.25)" }}>
-              Roughly half a second each, so this can take a while for a large selection.
+        {state.phase === "loading" && (() => {
+          const total = job?.total || ids?.length || 0;
+          const done = job?.processed || 0;
+          const pct = total ? Math.round((done / total) * 100) : 0;
+          return (
+            <div style={{ padding: "32px 0 12px", textAlign: "center", color: "rgba(255,255,255,0.55)", fontSize: 14 }}>
+              {job?.cancelRequested ? "Stopping after this group…" : `Asking the model about ${total || "the"} transaction${total === 1 ? "" : "s"}…`}
+              <div style={{ maxWidth: 420, margin: "14px auto 6px", height: 8, borderRadius: 5, background: "rgba(255,255,255,0.08)", overflow: "hidden" }}>
+                <div className={done ? undefined : "scan-indeterminate"} style={{ height: "100%", width: done ? `${pct}%` : "35%", borderRadius: 5, background: "linear-gradient(90deg,#6366f1,#22d3ee)", transition: "width .4s" }} />
+              </div>
+              <div style={{ fontSize: 12, color: "rgba(255,255,255,0.4)" }}>
+                {done ? `${done} of ${total} done · ${job.created} suggestion${job.created === 1 ? "" : "s"} so far` : "In groups of 20"}
+                {job?.etaMs != null && ` · about ${formatDuration(job.etaMs)} left`}
+                {job?.failed ? <span style={{ color: "#fbbf24" }}> · {job.failed} unanswered</span> : null}
+              </div>
+              <div style={{ fontSize: 12, marginTop: 10, color: "rgba(255,255,255,0.3)" }}>
+                You can minimise this and carry on — it keeps running, and a pill in the corner tells you when it is ready.
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {state.phase === "error" && (
           <div style={{ marginTop: 18, padding: "14px 16px", borderRadius: 10, background: "rgba(239,68,68,0.1)", border: "1px solid rgba(248,113,113,0.35)", fontSize: 13, color: "#f87171", lineHeight: 1.6 }}>
@@ -119,6 +168,9 @@ function AiReviewModal({ ids, categories, onClose, onApplied }) {
 
         {state.phase === "review" && (
           <>
+            {state.stopped && (
+              <div style={{ marginTop: 12, fontSize: 13, color: "#fbbf24" }}>Stopped early — these are the suggestions made before it stopped.</div>
+            )}
             {state.failed > 0 && (
               <div style={{ marginTop: 12, fontSize: 13, color: "#fbbf24" }}>
                 The model did not answer for {state.failed} transaction{state.failed === 1 ? "" : "s"}; those are left alone.
@@ -195,7 +247,7 @@ function AiReviewModal({ ids, categories, onClose, onApplied }) {
                 {changes.length} of {rows.length} will be changed
               </div>
               <div style={{ display: "flex", gap: 10 }}>
-                <button className="glass-btn glass-btn-ghost" style={{ padding: "9px 18px" }} onClick={onClose}>Cancel</button>
+                <button className="glass-btn glass-btn-ghost" style={{ padding: "9px 18px" }} onClick={finish}>Cancel</button>
                 <button
                   className="glass-btn glass-btn-primary"
                   style={{ padding: "9px 20px", opacity: (!changes.length || applying) ? 0.5 : 1 }}
@@ -209,9 +261,17 @@ function AiReviewModal({ ids, categories, onClose, onApplied }) {
           </>
         )}
 
-        {state.phase !== "review" && (
+        {state.phase === "loading" && (
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 18 }}>
+            {jobId && !job?.cancelRequested && (
+              <button className="glass-btn glass-btn-ghost" style={{ padding: "9px 18px" }} onClick={stop} title="Stop after the current group and review what is done">Stop</button>
+            )}
+            <button className="glass-btn glass-btn-primary" style={{ padding: "9px 18px" }} onClick={minimise}>Minimise</button>
+          </div>
+        )}
+        {state.phase === "error" && (
           <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 18 }}>
-            <button className="glass-btn glass-btn-ghost" style={{ padding: "9px 18px" }} onClick={onClose}>Close</button>
+            <button className="glass-btn glass-btn-ghost" style={{ padding: "9px 18px" }} onClick={finish}>Close</button>
           </div>
         )}
       </div>
@@ -233,7 +293,19 @@ export default function Transactions() {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkMsg, setBulkMsg] = useState(null);
   const [aiFor, setAiFor] = useState(null);
-  const [searchParams] = useSearchParams();
+  // A minimised AI run reopened from the corner pill (/transactions?aiReview=<job>)
+  const [aiResume, setAiResume] = useState(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const aiReviewParam = searchParams.get("aiReview");
+  useEffect(() => {
+    if (!aiReviewParam) return;
+    setAiFor(null);
+    setAiResume(aiReviewParam);
+    // Drop the parameter so a reload does not reopen it
+    const next = new URLSearchParams(searchParams);
+    next.delete("aiReview");
+    setSearchParams(next, { replace: true });
+  }, [aiReviewParam]);
   const [filters, setFilters] = useState({
     search: "",
     accountId: searchParams.get("accountId") || "",
@@ -540,12 +612,14 @@ export default function Transactions() {
         </GlassCard>
       )}
 
-      {aiFor && (
+      {(aiFor || aiResume) && (
         <AiReviewModal
-          ids={aiFor}
+          key={aiResume || "new"}
+          ids={aiResume ? null : aiFor}
+          jobId={aiResume}
           categories={allCategories}
-          onClose={() => setAiFor(null)}
-          onApplied={(text) => { setAiFor(null); setBulkMsg({ text }); setSelected([]); load(); }}
+          onClose={() => { setAiFor(null); setAiResume(null); }}
+          onApplied={(text) => { setAiFor(null); setAiResume(null); setBulkMsg({ text }); setSelected([]); load(); }}
         />
       )}
 
