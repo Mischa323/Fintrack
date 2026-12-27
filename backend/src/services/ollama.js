@@ -1,5 +1,5 @@
-// One place that talks to Ollama, so every feature behaves the same whatever
-// model is configured.
+// One place that talks to the language model — Ollama, or any OpenAI-compatible
+// API — so every feature behaves the same whatever model is configured.
 //
 // Models differ in ways that break naive parsing, and a self-hosted app cannot
 // assume which one is set:
@@ -68,42 +68,175 @@ async function post(url, body) {
   }
 }
 
-// Asks the model for JSON and returns it parsed, whatever shape the model
-// chose to answer in. Throws with a message that names the actual cause.
-async function generateJson({ url, model, prompt, images, constrain = true, numPredict = 1200 }) {
-  if (!model) throw new Error("No model configured — set one in Settings first");
-
-  const isImage = !!(images && images.length);
-  const base = {
+// One Ollama call, reduced to what generateJson needs to decide what to do next.
+async function ollamaAttempt({ url, model, prompt, images }, { withFormat, budget }) {
+  const data = await post(url, {
     model,
     prompt,
-    ...(isImage ? { images } : {}),
+    ...(images && images.length ? { images } : {}),
     stream: false,
     // Honoured by some models, ignored by others; harmless either way and it
     // makes the ones that respect it far faster.
     think: false,
+    // Constraining output empties the reply on some vision models, so the
+    // image path can turn it off; on text it is what keeps models reliable.
+    ...(withFormat ? { format: "json" } : {}),
+    options: { temperature: 0, num_predict: budget },
+  });
+  // A thinking model leaves `response` empty and puts everything in `thinking`
+  return {
+    parsed: extractJson(data.response) || extractJson(data.thinking),
+    truncated: data.done_reason === "length",
+    thoughtLength: (data.thinking || "").length,
   };
+}
 
-  const attempt = async ({ withFormat, budget }) => {
-    const data = await post(url, {
-      ...base,
-      // Constraining output empties the reply on some vision models, so the
-      // image path can turn it off; on text it is what keeps models reliable.
-      ...(withFormat ? { format: "json" } : {}),
-      options: { temperature: 0, num_predict: budget },
+// ── OpenAI-compatible providers ──────────────────────────────────────────────
+// The same /chat/completions API is spoken by OpenAI, OpenRouter, Groq, Mistral,
+// LM Studio, vLLM and others, but they disagree on details. OpenAI's reasoning
+// models reject `temperature` other than 1 and the old `max_tokens`; some
+// servers only know `max_tokens`; some lack JSON mode. Rather than keep a table
+// of who accepts what, a 400 that names a parameter switches that parameter for
+// this model and the call is retried — and remembered, so it happens once.
+const openAiQuirks = new Map(); // `${url}|${model}` -> { noTemperature, legacyMaxTokens, noJsonMode }
+
+// Receipts arrive as bare base64; the data URL needs the real image type.
+function imageDataUrl(base64) {
+  const type = base64.startsWith("/9j/") ? "image/jpeg"
+    : base64.startsWith("iVBOR") ? "image/png"
+    : base64.startsWith("UklGR") ? "image/webp"
+    : base64.startsWith("R0lGOD") ? "image/gif"
+    : "image/jpeg";
+  return `data:${type};base64,${base64}`;
+}
+
+function providerErrorMessage(err, { url, model }) {
+  let detail = "";
+  try { detail = JSON.parse(err.body).error?.message || ""; } catch { detail = (err.body || "").slice(0, 200); }
+  if (err.status === 401 || err.status === 403) {
+    return "The AI provider rejected the API key. Check it under Settings → AI.";
+  }
+  if (err.status === 404) return `The model "${model}" was not found at ${url}.${detail ? ` (${detail})` : ""}`;
+  if (err.status === 429) {
+    return `The AI provider refused the request: rate limit or quota reached.${detail ? ` (${detail})` : ""}`;
+  }
+  return `The AI provider returned HTTP ${err.status}${detail ? `: ${detail}` : ""}`;
+}
+
+async function openAiRequest({ url, apiKey, body }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${url}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      },
+      signal: controller.signal,
+      body: JSON.stringify(body),
     });
-    // A thinking model leaves `response` empty and puts everything in `thinking`
-    const parsed = extractJson(data.response) || extractJson(data.thinking);
-    return { parsed, data };
-  };
+    if (!response.ok) {
+      const error = new Error(`AI provider returned HTTP ${response.status}`);
+      error.body = await response.text().catch(() => "");
+      error.status = response.status;
+      throw error;
+    }
+    return await response.json();
+  } catch (err) {
+    if (err.name === "AbortError") throw new Error("The model took too long to answer");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Which request parameter a 400 complains about, if it names one we can drop.
+function quirkFromError(err) {
+  const text = `${err.body || ""}`.toLowerCase();
+  if (err.status !== 400 && err.status !== 422) return null;
+  if (/temperature/.test(text)) return "noTemperature";
+  if (/max_completion_tokens/.test(text)) return "legacyMaxTokens";
+  if (/response_format|json_object|json mode/.test(text)) return "noJsonMode";
+  return null;
+}
+
+async function openAiAttempt({ url, apiKey, model, prompt, images }, { withFormat, budget }) {
+  const key = `${url}|${model}`;
+  const quirks = { ...(openAiQuirks.get(key) || {}) };
+  const content = images && images.length
+    ? [{ type: "text", text: prompt }, ...images.map((b) => ({ type: "image_url", image_url: { url: imageDataUrl(b) } }))]
+    : prompt;
+
+  for (let tries = 0; tries < 4; tries++) {
+    const body = {
+      model,
+      messages: [
+        // JSON mode at OpenAI requires the word "JSON" in the messages
+        { role: "system", content: "Reply with a single JSON value only, no prose and no code fences." },
+        { role: "user", content },
+      ],
+      ...(quirks.noTemperature ? {} : { temperature: 0 }),
+      [quirks.legacyMaxTokens ? "max_tokens" : "max_completion_tokens"]: budget,
+      ...(withFormat && !quirks.noJsonMode ? { response_format: { type: "json_object" } } : {}),
+    };
+    let data;
+    try {
+      data = await openAiRequest({ url, apiKey, body });
+    } catch (err) {
+      const quirk = err.status ? quirkFromError(err) : null;
+      if (quirk && !quirks[quirk]) {
+        quirks[quirk] = true;
+        openAiQuirks.set(key, quirks);
+        continue;
+      }
+      if (err.status) {
+        const wrapped = new Error(providerErrorMessage(err, { url, model }));
+        wrapped.body = err.body;
+        wrapped.status = err.status;
+        throw wrapped;
+      }
+      throw err;
+    }
+    const choice = (data.choices || [])[0] || {};
+    const message = choice.message || {};
+    const text = Array.isArray(message.content)
+      ? message.content.map((part) => part.text || "").join("")
+      : message.content || "";
+    // Reasoning-capable servers (DeepSeek, Ollama's compatible endpoint) put
+    // the thinking in a side field; the answer can end up there too.
+    const reasoning = message.reasoning_content || message.reasoning || "";
+    return {
+      parsed: extractJson(text) || extractJson(reasoning),
+      truncated: choice.finish_reason === "length",
+      thoughtLength: reasoning.length,
+    };
+  }
+  throw new Error(`The model "${model}" rejected every request format that was tried`);
+}
+
+// Asks the model for JSON and returns it parsed, whatever shape the model
+// chose to answer in. Throws with a message that names the actual cause.
+// `provider` is "ollama" (default) or "openai" for any OpenAI-compatible API.
+async function generateJson({ provider = "ollama", url, apiKey, model, prompt, images, constrain = true, numPredict = 1200 }) {
+  if (!model) throw new Error("No model configured — set one in Settings first");
+
+  const isImage = !!(images && images.length);
+  const isOpenAi = provider === "openai";
+  const call = (options) => (isOpenAi ? openAiAttempt : ollamaAttempt)({ url, apiKey, model, prompt, images }, options);
+  // A hosted reasoning model counts its hidden reasoning against the cap, so it
+  // gets more room. It is a ceiling, not a target: a plain model stops early.
+  const firstBudget = isOpenAi ? Math.max(numPredict * 3, 3000) : numPredict;
 
   let last;
   try {
-    last = await attempt({ withFormat: constrain, budget: numPredict });
+    last = await call({ withFormat: constrain, budget: firstBudget });
   } catch (err) {
     if (isImage && /does not support|image|vision/i.test(err.body || err.message || "")) {
       throw new Error(
-        `The model "${model}" cannot read images. Choose a vision model in Settings — for example qwen3-vl. PDFs are read as text and need no vision model.`
+        isOpenAi
+          ? `The model "${model}" cannot read images. Choose a vision-capable model in Settings → AI, for example gpt-4o-mini. PDFs are read as text and need no vision model.`
+          : `The model "${model}" cannot read images. Choose a vision model in Settings — for example qwen3-vl. PDFs are read as text and need no vision model.`
       );
     }
     throw err;
@@ -113,21 +246,19 @@ async function generateJson({ url, model, prompt, images, constrain = true, numP
   // Nothing usable. The two causes worth retrying differ, so handle both:
   // a reply cut off mid-answer needs a bigger budget; an empty reply under a
   // format constraint usually means the model dislikes the constraint.
-  const truncated = last.data.done_reason === "length";
-  const retry = truncated
-    ? { withFormat: constrain, budget: numPredict * 3 }
-    : { withFormat: !constrain, budget: numPredict * 2 };
+  const retry = last.truncated
+    ? { withFormat: constrain, budget: firstBudget * 3 }
+    : { withFormat: !constrain, budget: firstBudget * 2 };
 
-  const second = await attempt(retry).catch(() => null);
+  const second = await call(retry).catch(() => null);
   if (second?.parsed) return second.parsed;
 
-  const thought = (last.data.thinking || "").length;
-  if (truncated) {
+  if (last.truncated) {
     throw new Error(
       `The model "${model}" ran out of room before answering — it spent the whole budget reasoning. A model without a thinking mode handles this far better.`
     );
   }
-  if (thought > 0) {
+  if (last.thoughtLength > 0) {
     throw new Error(
       `The model "${model}" reasoned but never gave an answer. Try a model without a thinking mode for this.`
     );

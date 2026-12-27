@@ -90,7 +90,7 @@ To actually get Watchtower auto-updates, images must be published (GitHub Action
 
 `backend/package.json` `version` is the **single source of truth** — bump it on
 every meaningful change (keep `frontend/package.json` in sync for tidiness).
-Currently **1.35.0**.
+Currently **1.36.0**.
 
 - `GET /version` → `{ version, buildTime }` (authenticated)
 - `GET /version/check` → compares against the `version` in `backend/package.json`
@@ -220,6 +220,42 @@ What it handles, each found by testing rather than guessed:
 Verified across three configurations — normal, a thinking model used for
 everything, and no vision model at all — labelling, PDF and photo each either
 work or fail with a message that says what to change.
+
+## OpenAI-compatible providers (v1.36.0)
+
+Settings → AI chooses the model API: **Ollama** (default, local) or **any
+OpenAI-compatible `/chat/completions` API** — OpenAI, OpenRouter, Groq, Mistral,
+LM Studio, vLLM. `Settings.aiProvider` (`ollama`|`openai`), `aiOpenaiUrl` (default
+`https://api.openai.com/v1`, https kept — unlike the Ollama URL, which is forced
+to http) and `aiApiKey` (never returned by `/config`, only `hasAiApiKey`; blank on
+PUT keeps it, `null` clears it). `aiModel`/`aiVisionModel` name models of the
+active provider; on `openai` an empty vision model falls back to the text model,
+since hosted models usually read images.
+
+- Still **one entry point**: `generateJson({ provider, url, apiKey, model, … })`
+  in `services/ollama.js` (file name kept). Every caller passes the provider
+  fields from `getConfig()`; the retry logic (truncation → bigger budget, empty →
+  flip JSON mode) is shared. Hosted reasoning models count hidden reasoning
+  against the cap, so the OpenAI budget is `max(numPredict×3, 3000)` — a ceiling.
+- **Servers disagree on parameters**, so a 400/422 that names one is learned per
+  `url|model` and retried: `temperature` (OpenAI reasoning models only accept 1)
+  → dropped; `max_completion_tokens` unknown → `max_tokens`; JSON mode unknown →
+  off. Remembered in memory, so it costs one extra call per model per process.
+- OpenAI JSON mode **requires the word "JSON" in the messages** or it 400s; a
+  system message ("Reply with a single JSON value only…") provides it. Receipt
+  prompts did not contain the word.
+- Images go as `image_url` data URLs; the mime type is sniffed from the base64
+  prefix (receipts pass bare base64). A model that rejects images gets the same
+  "cannot read images" message as on Ollama.
+- `/ai/status` on openai lists `GET {url}/models` minus embedding/speech/image
+  models; it cannot tell which accept images, so `visionModels: null` and the UI
+  offers every model for both roles.
+- The UI warns that labelled transactions and receipts are sent to the provider;
+  the old "nothing left this machine" text in Transactions was made neutral.
+- Tested against a fake server that mimics OpenAI's strict rejections, a server
+  without `max_completion_tokens`/JSON mode that fences its reply, a text-only
+  model, a model that truncates, a wrong/missing key and an unknown model — plus
+  an Ollama regression run. Not yet run against the real OpenAI API.
 
 ## Local AI (Ollama)
 
