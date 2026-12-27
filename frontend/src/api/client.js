@@ -251,4 +251,41 @@ export const auth = {
   disable2FA: (password) => api.post("/auth/2fa/disable", { password }).then((r) => r.data),
 };
 
+// The Assistant: insights from FinTrack's own numbers, and an AI chat that
+// streams its answer (newline-delimited JSON events), so fetch, not axios.
+export const assistant = {
+  insights: () => api.get("/assistant/insights").then((r) => r.data),
+  conversations: () => api.get("/assistant/conversations").then((r) => r.data),
+  conversation: (id) => api.get(`/assistant/conversations/${id}`).then((r) => r.data),
+  deleteConversation: (id) => api.delete(`/assistant/conversations/${id}`).then((r) => r.data),
+  async chat({ conversationId, message, signal, onEvent }) {
+    const response = await fetch(`${API_BASE}/assistant/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken() || ""}` },
+      body: JSON.stringify({ conversationId, message }),
+      signal,
+    });
+    if (response.status === 401) { clearToken(); window.location.href = "/login"; return; }
+    if (!response.ok) {
+      let msg = `Request failed (${response.status})`;
+      try { msg = (await response.json()).error || msg; } catch { /* not JSON */ }
+      throw new Error(msg);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line) { try { onEvent(JSON.parse(line)); } catch { /* partial line */ } }
+      }
+    }
+  },
+};
+
 export default api;

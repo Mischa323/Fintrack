@@ -32,7 +32,7 @@ backend/
   src/services/                 # backupService, recurringService, jwtSecret,
                                 #   receipts, msGraph, mailScan, ...
 frontend/
-  src/pages/                    # Dashboard, Accounts, Transactions, Categories,
+  src/pages/                    # Dashboard, Accounts, Transactions, Assistant, Categories,
                                 #   Recurring, Goals, Loans, Receipts, ScanStatus,
                                 #   Import, Settings, Login
   src/api/client.js             # axios API client
@@ -91,7 +91,7 @@ To actually get Watchtower auto-updates, images must be published (GitHub Action
 
 `backend/package.json` `version` is the **single source of truth** — bump it on
 every meaningful change (keep `frontend/package.json` in sync for tidiness).
-Currently **1.38.0**.
+Currently **1.39.0**.
 
 - `GET /version` → `{ version, buildTime }` (authenticated)
 - `GET /version/check` → compares against the `version` in `backend/package.json`
@@ -453,6 +453,51 @@ restart). Without the flag the old synchronous call still works.
   `/transactions?aiReview=<jobId>`) and any running mailbox scan / receipt upload
   (→ Scan status). Applying, Cancel in the review, or × on the pill forgets it.
 - Scan status lists AI runs too ("Suggestions" / "Unanswered", a Review link).
+
+## Assistant: savings insights + AI chat (v1.39.0)
+
+Page `Assistant.jsx` at `/assistant` (nav "✨ Assistant"). Left: findings
+FinTrack computes itself; right: a chat with the configured model (Ollama or
+OpenAI-compatible) that is handed the same figures.
+
+- **`services/assistant.js` is the only place that knows the numbers.**
+  `buildFacts()` reads the DB (12 months of INCOME/EXPENSE only — transfers are
+  never income/expense): months, 3-month averages + savings rate, category trend
+  (last 3 full months vs the 3 before), top merchants (90 days), recurring
+  payments (set up under Recurring + **detected**), price rises, possible double
+  charges (same amount + description ≤2 days, ≥€5), goals, outstanding loans.
+  `insightsFrom()` → findings for the page, each with a Dutch `ask` question the
+  "✨ Ask for advice" button sends to the chat. `systemPrompt()` → the facts as
+  compact text plus rules (quote only these numbers, concrete savings per
+  month/year, general help not financial advice, answer in the user's language).
+  The model never sees raw transactions — only the summary.
+- `merchantKey()` groups descriptions (drops bank boilerplate like `BEA, Apple
+  Pay`, `,PAS 089`, numbers, TLDs) so one merchant counts once.
+- **Detected recurring payment** = charged in ≥3 of the last 4 full months, at
+  most one charge per month (a weekly supermarket is not a subscription), at a
+  fixed price that may have changed once (each charge within 5% of the first or
+  the last). A takeaway ordered monthly at varying amounts is not one. A price
+  rise is dated from the first charge at the new price.
+- **Streaming**: `streamChat()` in `services/ollama.js` (Ollama `/api/chat`
+  NDJSON, OpenAI SSE `/chat/completions`, same quirk learning for
+  `temperature`/`max_completion_tokens`). It yields `text` / `thinking` /
+  `truncated`; inline `<think>…</think>` and `reasoning_content` are not shown
+  as answer. An idle timeout (120s between chunks) replaces the whole-request
+  timeout, so a long answer never hits nginx's 300s limit. No answer at all →
+  an error that names the reasoning-budget cause.
+- `POST /assistant/chat { conversationId?, message }` streams NDJSON events
+  (`conversation`, `thinking`, `text`, `truncated`, `done`, `error`) with
+  `X-Accel-Buffering: no` so nginx does not buffer. The browser reads it with
+  `fetch` (axios cannot stream) in `api/client.js` `assistant.chat`. Last 12
+  messages are sent as history. Closing the request (Stop / leaving) aborts the
+  model call; the partial answer is saved with "_(stopped)_". A first question
+  that got no answer deletes its empty conversation.
+- `ChatConversation` / `ChatMessage` tables (migration
+  `20240130_assistant_chat`); `GET/DELETE /assistant/conversations[/:id]`,
+  `GET /assistant/insights` (works without any model).
+- Answers render through a tiny Markdown subset in `Assistant.jsx` (headings,
+  lists, bold/italic/code) built as React elements — never as HTML.
+- With a hosted provider the page says the financial summary is sent to it.
 
 ## SMB backups with a login (v1.35.0)
 

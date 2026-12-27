@@ -283,4 +283,160 @@ function pick(obj, ...names) {
   return null;
 }
 
-module.exports = { generateJson, extractJson, unwrap, pick };
+// ── Streaming chat (the Assistant) ───────────────────────────────────────────
+// A conversation in free text rather than JSON, streamed so the answer appears
+// as it is written and no proxy timeout is hit on a long one. Yields
+// { type: "text", text } for answer text and { type: "thinking" } while a
+// reasoning model is still thinking. Same providers and quirks as generateJson.
+const IDLE_TIMEOUT_MS = 120000; // between two chunks, not for the whole answer
+
+// Reads a fetch body line by line, failing if it goes quiet for too long.
+async function* lines(response, controller) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let timer;
+  const arm = () => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), IDLE_TIMEOUT_MS); };
+  arm();
+  try {
+    for await (const chunk of response.body) {
+      arm();
+      buffer += decoder.decode(chunk, { stream: true });
+      let nl;
+      while ((nl = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line) yield line;
+      }
+    }
+    if (buffer.trim()) yield buffer.trim();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Some models (DeepSeek-R1 and kin) write their reasoning inline as
+// <think>…</think>; that is not part of the answer.
+function thinkFilter() {
+  let inThink = false;
+  return (text) => {
+    let out = "";
+    let rest = text;
+    while (rest) {
+      if (inThink) {
+        const end = rest.indexOf("</think>");
+        if (end < 0) return { text: out, thinking: true };
+        inThink = false;
+        rest = rest.slice(end + 8);
+      } else {
+        const start = rest.indexOf("<think>");
+        if (start < 0) { out += rest; break; }
+        out += rest.slice(0, start);
+        inThink = true;
+        rest = rest.slice(start + 7);
+      }
+    }
+    return { text: out, thinking: inThink };
+  };
+}
+
+async function openStream(fetchUrl, headers, body, signal) {
+  const controller = new AbortController();
+  if (signal) signal.addEventListener("abort", () => controller.abort(), { once: true });
+  const response = await fetch(fetchUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    signal: controller.signal,
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const error = new Error(`HTTP ${response.status}`);
+    error.body = await response.text().catch(() => "");
+    error.status = response.status;
+    throw error;
+  }
+  return { response, controller };
+}
+
+async function* ollamaStream({ url, model, messages, numPredict, signal }) {
+  let opened;
+  try {
+    opened = await openStream(`${url}/api/chat`, {}, {
+      model, messages, stream: true, think: false,
+      options: { temperature: 0.3, num_predict: numPredict },
+    }, signal);
+  } catch (err) {
+    if (err.status === 404) throw new Error(`The model "${model}" is not installed in Ollama (ollama pull ${model}).`);
+    if (err.status) throw new Error(`Ollama returned HTTP ${err.status}${err.body ? `: ${err.body.slice(0, 200)}` : ""}`);
+    throw new Error(`Could not reach Ollama at ${url} (${err.cause?.code || err.message}).`);
+  }
+  const filter = thinkFilter();
+  for await (const line of lines(opened.response, opened.controller)) {
+    let data;
+    try { data = JSON.parse(line); } catch { continue; }
+    if (data.error) throw new Error(`Ollama: ${data.error}`);
+    if (data.message?.thinking) yield { type: "thinking" };
+    if (data.message?.content) {
+      const { text, thinking } = filter(data.message.content);
+      if (text) yield { type: "text", text };
+      else if (thinking) yield { type: "thinking" };
+    }
+    if (data.done && data.done_reason === "length") yield { type: "truncated" };
+  }
+}
+
+async function* openAiStream({ url, apiKey, model, messages, numPredict, signal }) {
+  const key = `${url}|${model}`;
+  const quirks = { ...(openAiQuirks.get(key) || {}) };
+  let opened;
+  for (let tries = 0; tries < 4 && !opened; tries++) {
+    try {
+      opened = await openStream(`${url}/chat/completions`, apiKey ? { Authorization: `Bearer ${apiKey}` } : {}, {
+        model, messages, stream: true,
+        ...(quirks.noTemperature ? {} : { temperature: 0.3 }),
+        // Hidden reasoning counts against the cap on reasoning models
+        [quirks.legacyMaxTokens ? "max_tokens" : "max_completion_tokens"]: Math.max(numPredict * 3, 4000),
+      }, signal);
+    } catch (err) {
+      const quirk = err.status ? quirkFromError(err) : null;
+      if (quirk && !quirks[quirk]) { quirks[quirk] = true; openAiQuirks.set(key, quirks); continue; }
+      if (err.status) throw new Error(providerErrorMessage(err, { url, model }));
+      throw new Error(`Could not reach the AI provider at ${url} (${err.cause?.code || err.message}).`);
+    }
+  }
+  if (!opened) throw new Error(`The model "${model}" rejected every request format that was tried`);
+  const filter = thinkFilter();
+  for await (const line of lines(opened.response, opened.controller)) {
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (payload === "[DONE]") break;
+    let data;
+    try { data = JSON.parse(payload); } catch { continue; }
+    if (data.error) throw new Error(`AI provider: ${data.error.message || data.error}`);
+    const choice = (data.choices || [])[0] || {};
+    const delta = choice.delta || {};
+    if (delta.reasoning_content || delta.reasoning) yield { type: "thinking" };
+    const content = Array.isArray(delta.content) ? delta.content.map((p) => p.text || "").join("") : delta.content;
+    if (content) {
+      const { text, thinking } = filter(content);
+      if (text) yield { type: "text", text };
+      else if (thinking) yield { type: "thinking" };
+    }
+    if (choice.finish_reason === "length") yield { type: "truncated" };
+  }
+}
+
+// messages: [{ role: "system"|"user"|"assistant", content }]
+async function* streamChat({ provider = "ollama", url, apiKey, model, messages, numPredict = 1500, signal }) {
+  if (!model) throw new Error("No model configured — set one in Settings → AI first");
+  const source = provider === "openai"
+    ? openAiStream({ url, apiKey, model, messages, numPredict, signal })
+    : ollamaStream({ url, model, messages, numPredict, signal });
+  let wrote = false;
+  for await (const event of source) {
+    if (event.type === "text") wrote = true;
+    yield event;
+  }
+  if (!wrote) throw new Error(`The model "${model}" gave no answer — a reasoning model can spend its whole budget thinking. Try a non-reasoning model in Settings → AI.`);
+}
+
+module.exports = { generateJson, streamChat, extractJson, unwrap, pick };
