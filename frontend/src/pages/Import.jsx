@@ -6,6 +6,21 @@ const STEPS_MAYBE = ["Source", "Accounts", "Transactions"];
 const STEPS_FINTRACK = ["Source", "Restore"];
 const STEPS_ABN = ["Source", "Statement"];
 
+// Where a new import starts: the previous import's choices (remembered after
+// every import) or the user's own defaults (Settings → Import). Transfer
+// handling falls back to the server-wide default. A Maybe account mapping is
+// always remembered, since it is matching data rather than a preference.
+function startingChoices(cfg) {
+  const p = cfg?.importPrefs || { useLast: true, last: {}, defaults: {} };
+  const src = (p.useLast ? p.last : p.defaults) || {};
+  return {
+    useLast: p.useLast !== false,
+    abnAccountId: src.abnAccountId || null,
+    transferMode: (p.useLast && p.last?.transferMode) || cfg?.transferDetection || "confirm",
+    maybeMapping: p.last?.maybeMapping || {},
+  };
+}
+
 function StepIndicator({ steps, current }) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 0, marginBottom: 32 }}>
@@ -134,7 +149,7 @@ function ResultBanner({ result, onDismiss }) {
 }
 
 // ── Step 1: choose source ────────────────────────────────────────────────────
-function StepSource({ onChoose }) {
+function StepSource({ onChoose, done, onDismissDone }) {
   const [accounts, setAccounts] = useState([]);
   const [accountId, setAccountId] = useState("");
   const [clearing, setClearing] = useState(false);
@@ -163,7 +178,21 @@ function StepSource({ onChoose }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-      <div style={{ fontSize: 15, color: "rgba(255,255,255,0.55)" }}>Choose where you want to import data from.</div>
+      {done && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <ResultBanner result={done} onDismiss={onDismissDone} />
+          {done.perAccount?.length > 0 && (
+            <div style={{ fontSize: 13, color: "rgba(255,255,255,0.5)", display: "flex", flexDirection: "column", gap: 4 }}>
+              {done.perAccount.map((p) => (
+                <div key={p.name || "unnamed"}>{p.name || "unnamed"}: {p.imported} imported{p.skipped ? `, ${p.skipped} skipped` : ""}</div>
+              ))}
+            </div>
+          )}
+          {done.candidates?.length > 0 && <TransferCandidates candidates={done.candidates} />}
+          <UnlinkedIbans items={done.unlinked} />
+        </div>
+      )}
+      <div style={{ fontSize: 15, color: "rgba(255,255,255,0.55)" }}>{done ? "Import something else:" : "Choose where you want to import data from."}</div>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
         {[
           {
@@ -326,7 +355,7 @@ function StepMaybeAccounts({ onDone, onBack }) {
 // ── Maybe step 3: transactions.csv ───────────────────────────────────────────
 // A Maybe export contains every account in one file, so the file is inspected
 // first and each account it names is mapped to a FinTrack account.
-function StepMaybeTransactions({ onBack }) {
+function StepMaybeTransactions({ onBack, cfg, onImported }) {
   const [accounts, setAccounts] = useState([]);
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState(null);
@@ -335,6 +364,7 @@ function StepMaybeTransactions({ onBack }) {
   const [loading, setLoading] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [result, setResult] = useState(null);
+  const [remembered, setRemembered] = useState({});
   const fileRef = useRef();
 
   useEffect(() => { accountsApi.list().then(setAccounts); }, []);
@@ -349,12 +379,19 @@ function StepMaybeTransactions({ onBack }) {
     try {
       const info = await importApi.maybeInspect(f);
       setPreview(info);
-      // Pre-fill with whatever matched by name; the rest is left for the user
+      // Pre-fill with the mapping remembered from an earlier import, then with
+      // whatever matched by name; the rest is left for the user
+      const saved = startingChoices(cfg).maybeMapping;
+      const known = new Set(accounts.map((a) => a.id));
       const initial = {};
+      const fromMemory = {};
       for (const g of info.groups) {
-        if (g.name && g.matchedAccount) initial[g.name] = g.matchedAccount.id;
+        const key = g.name || "__fallback__";
+        if (saved[key] && known.has(saved[key])) { initial[key] = saved[key]; fromMemory[key] = true; }
+        else if (g.name && g.matchedAccount) initial[g.name] = g.matchedAccount.id;
       }
       setMapping(initial);
+      setRemembered(fromMemory);
     } catch (e) {
       setResult({ error: true, message: e.response?.data?.error || e.message });
     } finally {
@@ -373,9 +410,11 @@ function StepMaybeTransactions({ onBack }) {
     try {
       // Rows without an account name fall back to the account chosen for them
       const res = await importApi.maybe(mapping.__fallback__ || null, file, mapping);
-      const lines = [`✓ ${res.imported} transactions imported`];
+      const lines = [`✓ Maybe Finance: ${res.imported} transactions imported`];
       if (res.skipped) lines.push(`${res.skipped} skipped`);
-      setResult({ message: lines.join(", "), perAccount: res.perAccount, errors: res.errors });
+      // Remember which FinTrack account each Maybe account went to
+      configApi.importPrefs({ last: { maybeMapping: mapping } }).catch(() => {});
+      onImported({ message: lines.join(", "), perAccount: res.perAccount, errors: res.errors });
     } catch (e) {
       setResult({ error: true, message: e.response?.data?.error || e.message });
     } finally {
@@ -447,7 +486,9 @@ function StepMaybeTransactions({ onBack }) {
                   <div style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{g.name}</div>
                   <div style={{ color: "rgba(255,255,255,0.4)" }}>
                     {g.count} transaction{g.count !== 1 ? "s" : ""}
-                    {g.matchedAccount && <span style={{ color: "#6ee7b7" }}> · matched by name</span>}
+                    {remembered[g.name]
+                      ? <span style={{ color: "#6ee7b7" }}> · as last time</span>
+                      : g.matchedAccount && <span style={{ color: "#6ee7b7" }}> · matched by name</span>}
                   </div>
                 </div>
                 {accountPicker(
@@ -635,7 +676,7 @@ function UnlinkedIbans({ items }) {
   );
 }
 
-function StepAbnCamt({ onBack }) {
+function StepAbnCamt({ onBack, cfg, onImported }) {
   const [accounts, setAccounts] = useState([]);
   const [accountId, setAccountId] = useState("");
   const [files, setFiles] = useState([]);
@@ -644,16 +685,32 @@ function StepAbnCamt({ onBack }) {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [mode, setMode] = useState(null); // null until the default loads
-  const [candidates, setCandidates] = useState([]);
-  const [unlinked, setUnlinked] = useState([]);
+  const [defaultsNote, setDefaultsNote] = useState(null);
   const fileRef = useRef();
+  const started = useRef(false);
+  const start = startingChoices(cfg);
 
+  useEffect(() => { accountsApi.list().then(setAccounts); }, []);
+
+  // Start from the last import's choices or the saved defaults, once both the
+  // accounts and the preferences are in. An IBAN match on the files still wins.
   useEffect(() => {
-    accountsApi.list().then((a) => { setAccounts(a); if (a[0]) setAccountId(a[0].id); });
-    configApi.get()
-      .then((c) => setMode(c.transferDetection || "confirm"))
-      .catch(() => setMode("confirm"));
-  }, []);
+    if (started.current || !cfg || !accounts.length) return;
+    started.current = true;
+    if (!accountId) setAccountId(accounts.some((a) => a.id === start.abnAccountId) ? start.abnAccountId : accounts[0].id);
+    setMode(start.transferMode);
+  }, [cfg, accounts]);
+
+  const saveAsDefaults = async () => {
+    setDefaultsNote(null);
+    try {
+      await configApi.importPrefs({ useLast: false, defaults: { abnAccountId: accountId } });
+      await configApi.update({ transferDetection: mode });
+      setDefaultsNote("✓ Saved — every import now starts from these. Change them in Settings → Import.");
+    } catch (e) {
+      setDefaultsNote("Could not save: " + (e.response?.data?.error || e.message));
+    }
+  };
 
   // Inspect as soon as files are picked, so the contents can be confirmed and
   // the account matching the statement IBAN preselected.
@@ -661,8 +718,6 @@ function StepAbnCamt({ onBack }) {
     setFiles(list);
     setPreview(null);
     setResult(null);
-    setCandidates([]);
-    setUnlinked([]);
     if (!list.length) return;
     setInspecting(true);
     try {
@@ -682,17 +737,19 @@ function StepAbnCamt({ onBack }) {
     setResult(null);
     try {
       const res = await importApi.camt(accountId, files, mode);
-      const bits = [`✓ ${res.imported} transaction${res.imported !== 1 ? "s" : ""} imported`];
+      const target = accounts.find((a) => a.id === accountId);
+      const bits = [`✓ ABN AMRO${target ? ` → ${target.name}` : ""}: ${res.imported} transaction${res.imported !== 1 ? "s" : ""} imported`];
       if (res.fileCount > 1) bits.push(`from ${res.fileCount} files`);
       if (res.skipped) bits.push(`${res.skipped} skipped as duplicates`);
       if (res.transfersLinked) bits.push(`${res.transfersLinked} linked as transfers`);
-      setResult({ message: bits.join(", ") });
-      if (res.transferCandidates > 0) {
-        setCandidates(await importApi.transferCandidates());
-      }
-      // Surface counterparty accounts we could not resolve, which is the usual
-      // reason a transfer to your own savings account goes undetected.
-      importApi.unlinkedIbans().then(setUnlinked).catch(() => {});
+      // Remembered so the next import starts from the same choices
+      configApi.importPrefs({ last: { abnAccountId: accountId, transferMode: mode } }).catch(() => {});
+      const found = res.transferCandidates > 0 ? await importApi.transferCandidates().catch(() => []) : [];
+      // Counterparty accounts we could not resolve are the usual reason a
+      // transfer to your own savings account goes undetected.
+      const missing = await importApi.unlinkedIbans().catch(() => []);
+      // Back to the start screen, which shows what was imported
+      onImported({ message: bits.join(", "), candidates: found, unlinked: missing });
     } catch (e) {
       setResult({ error: true, message: e.response?.data?.error || e.message });
     } finally {
@@ -793,14 +850,24 @@ function StepAbnCamt({ onBack }) {
             );
           })}
         </div>
-        <div style={{ fontSize: 12, color: "rgba(255,255,255,0.35)", marginTop: 6 }}>
-          The default comes from Settings → Server and can be changed there.
-        </div>
       </div>
 
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 12, color: "rgba(255,255,255,0.4)", marginTop: -8 }}>
+        <span>
+          {start.useLast ? "Filled in from your last import" : "Filled in from your defaults"} ·{" "}
+          <a href="/settings?tab=import" style={{ color: "#a5b4fc" }}>Settings → Import</a>
+        </span>
+        <button type="button" onClick={saveAsDefaults} disabled={!accountId || !mode}
+          style={{ background: "none", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 8, color: "rgba(255,255,255,0.7)", padding: "5px 10px", cursor: "pointer", fontSize: 12 }}
+          title="Start every import with this account and transfer setting">
+          ☆ Make these my defaults
+        </button>
+      </div>
+      {defaultsNote && (
+        <div style={{ fontSize: 12, color: defaultsNote.startsWith("✓") ? "#34d399" : "#f87171", marginTop: -8 }}>{defaultsNote}</div>
+      )}
+
       <ResultBanner result={result} onDismiss={() => setResult(null)} />
-      <TransferCandidates candidates={candidates} />
-      <UnlinkedIbans items={unlinked} />
 
       <div style={{ display: "flex", gap: 10 }}>
         <button className="glass-btn" style={{ padding: "11px 20px" }} onClick={onBack}>← Back</button>
@@ -907,13 +974,27 @@ function StepRestore({ onBack }) {
 export default function Import() {
   const [source, setSource] = useState(null); // "maybe" | "fintrack"
   const [step, setStep] = useState(0);
+  const [cfg, setCfg] = useState(null); // includes the import preferences
+  const [done, setDone] = useState(null); // what the import just finished did
+
+  const loadCfg = () => configApi.get().then(setCfg).catch(() => setCfg({}));
+  useEffect(() => { loadCfg(); }, []);
+
+  // After a successful import, go back to the start screen and show the result
+  const finished = (result) => {
+    setDone(result);
+    setSource(null);
+    setStep(0);
+    loadCfg();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   const steps = source === "fintrack" ? STEPS_FINTRACK
     : source === "abn" ? STEPS_ABN
     : source === "maybe" ? STEPS_MAYBE
     : ["Source"];
 
-  const chooseSource = (s) => { setSource(s); setStep(1); };
+  const chooseSource = (s) => { setDone(null); setSource(s); setStep(1); };
   const back = () => { if (step === 1) { setSource(null); setStep(0); } else setStep((s) => s - 1); };
 
   return (
@@ -926,10 +1007,10 @@ export default function Import() {
       <StepIndicator steps={steps} current={step} />
 
       <GlassCard style={{ padding: "28px 28px" }}>
-        {step === 0 && <StepSource onChoose={chooseSource} />}
+        {step === 0 && <StepSource onChoose={chooseSource} done={done} onDismissDone={() => setDone(null)} />}
         {source === "maybe" && step === 1 && <StepMaybeAccounts onDone={() => setStep(2)} onBack={back} />}
-        {source === "maybe" && step === 2 && <StepMaybeTransactions onBack={back} />}
-        {source === "abn" && step === 1 && <StepAbnCamt onBack={back} />}
+        {source === "maybe" && step === 2 && <StepMaybeTransactions onBack={back} cfg={cfg} onImported={finished} />}
+        {source === "abn" && step === 1 && <StepAbnCamt onBack={back} cfg={cfg} onImported={finished} />}
         {source === "fintrack" && step === 1 && <StepRestore onBack={back} />}
       </GlassCard>
     </div>

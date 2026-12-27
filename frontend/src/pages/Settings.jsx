@@ -555,7 +555,6 @@ function ServerConfig() {
       const res = await api.put("/config", {
         appName: config.appName, defaultCurrency: config.defaultCurrency,
         appPort: config.appPort ? Number(config.appPort) : undefined, jwtSecret: config.jwtSecret || undefined,
-        transferDetection: config.transferDetection,
         loginBlockEnabled: config.loginBlockEnabled,
         loginMaxAttempts: Number(config.loginMaxAttempts) || 5,
         loginBlockMinutes: Number(config.loginBlockMinutes) || 15,
@@ -586,43 +585,6 @@ function ServerConfig() {
         <Field label="Default currency"><input className="glass-input" style={inp} value={config.defaultCurrency} onChange={e => setConfig(c => ({ ...c, defaultCurrency: e.target.value.toUpperCase() }))} maxLength={3} placeholder="EUR" /></Field>
         <Field label="Server port"><input className="glass-input" style={inp} type="number" value={config.appPort} onChange={e => setConfig(c => ({ ...c, appPort: e.target.value }))} placeholder="3001" /></Field>
         <Field label="JWT secret (leave blank to keep current)" help={GUIDES.jwtSecret}><input className="glass-input" style={inp} type="password" value={config.jwtSecret} onChange={e => setConfig(c => ({ ...c, jwtSecret: e.target.value }))} placeholder="New secret…" /></Field>
-      </div>
-
-      <div style={{ marginTop: 18, paddingTop: 18, borderTop: "1px solid rgba(255,255,255,0.07)" }}>
-        <div style={{ fontSize: 13, color: "rgba(255,255,255,0.6)", fontWeight: 600, marginBottom: 4 }}>
-          Transfers between your own accounts
-        </div>
-        <div style={{ fontSize: 13, color: "rgba(255,255,255,0.45)", marginBottom: 10, lineHeight: 1.6 }}>
-          Default for bank imports. Moving money between two of your own accounts appears twice in
-          bank data; linking the two sides keeps it out of your income and expense totals.
-          You can still change this per import.
-        </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {[
-            { id: "confirm", label: "Ask me",    desc: "Detect them, I confirm each one" },
-            { id: "auto",    label: "Automatic", desc: "Link them during import" },
-            { id: "off",     label: "Off",       desc: "Keep as income and expense" },
-          ].map(m => {
-            const active = config.transferDetection === m.id;
-            return (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => setConfig(c => ({ ...c, transferDetection: m.id }))}
-                style={{
-                  flex: "1 1 140px", padding: "10px 12px", borderRadius: 10, cursor: "pointer",
-                  textAlign: "left", fontSize: 13,
-                  border: `1px solid ${active ? "rgba(129,140,248,0.6)" : "rgba(255,255,255,0.1)"}`,
-                  background: active ? "rgba(99,102,241,0.18)" : "rgba(255,255,255,0.03)",
-                  color: active ? "#c7d2fe" : "rgba(255,255,255,0.55)",
-                }}
-              >
-                <div style={{ fontWeight: 600 }}>{m.label}</div>
-                <div style={{ fontSize: 11, opacity: 0.75, marginTop: 2 }}>{m.desc}</div>
-              </button>
-            );
-          })}
-        </div>
       </div>
 
       <div style={{ marginTop: 18, paddingTop: 18, borderTop: "1px solid rgba(255,255,255,0.07)" }}>
@@ -1507,11 +1469,128 @@ const NAV_TABS = [
   { id: "security",   label: "Security",   icon: "🔐" },
   { id: "users",      label: "Users",      icon: "👥", adminOnly: true },
   { id: "server",     label: "Server",     icon: "⚙",  adminOnly: true },
+  { id: "import",     label: "Import",     icon: "⇪",  adminOnly: true },
   { id: "ai",         label: "AI",         icon: "✨", adminOnly: true },
   { id: "mail",       label: "Mailbox",    icon: "📧", adminOnly: true },
   { id: "sso",        label: "SSO",        icon: "🔑", adminOnly: true },
   { id: "backups",    label: "Backups",    icon: "💾", adminOnly: true },
 ];
+
+// ── Import defaults ───────────────────────────────────────────
+const TRANSFER_OPTIONS = [
+  { id: "confirm", label: "Ask me",    desc: "Detect them, I confirm each one" },
+  { id: "auto",    label: "Automatic", desc: "Link them during import" },
+  { id: "off",     label: "Off",       desc: "Keep as income and expense" },
+];
+
+function ImportDefaults() {
+  const [cfg, setCfg] = useState(null);
+  const [accounts, setAccounts] = useState([]);
+  const [useLast, setUseLast] = useState(true);
+  const [abnAccountId, setAbnAccountId] = useState("");
+  const [transfer, setTransfer] = useState("confirm");
+  const [msg, setMsg] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = async () => {
+    const [c, a] = await Promise.all([api.get("/config").then((r) => r.data), api.get("/accounts").then((r) => r.data)]);
+    setCfg(c);
+    setAccounts(a);
+    setUseLast(c.importPrefs?.useLast !== false);
+    setAbnAccountId(c.importPrefs?.defaults?.abnAccountId || "");
+    setTransfer(c.transferDetection || "confirm");
+  };
+  useEffect(() => { load().catch(() => setMsg({ type: "error", text: "Could not load settings" })); }, []);
+
+  const save = async (e) => {
+    e.preventDefault(); setBusy(true); setMsg(null);
+    try {
+      await api.patch("/config/import-prefs", { useLast, defaults: { abnAccountId: abnAccountId || null } });
+      await api.put("/config", { transferDetection: transfer });
+      await load();
+      setMsg({ type: "success", text: "Import defaults saved" });
+    } catch (err) { setMsg({ type: "error", text: err.response?.data?.error || "Failed to save" }); }
+    finally { setBusy(false); }
+  };
+
+  const forgetLast = async () => {
+    setMsg(null);
+    try { await api.patch("/config/import-prefs", { last: null }); await load(); setMsg({ type: "success", text: "Last import choices forgotten" }); }
+    catch (err) { setMsg({ type: "error", text: err.response?.data?.error || "Failed" }); }
+  };
+
+  if (!cfg) return <p style={{ color: "rgba(255,255,255,0.4)", fontSize: 14 }}>Loading…</p>;
+
+  const last = cfg.importPrefs?.last || {};
+  const nameOf = (id) => accounts.find((a) => a.id === id)?.name;
+  const modeLabel = (id) => TRANSFER_OPTIONS.find((m) => m.id === id)?.label;
+  const lastBits = [
+    last.abnAccountId && nameOf(last.abnAccountId) && `bank statements into “${nameOf(last.abnAccountId)}”`,
+    last.transferMode && `transfers: ${modeLabel(last.transferMode)}`,
+    last.maybeMapping && Object.keys(last.maybeMapping).length > 0 && `${Object.keys(last.maybeMapping).length} Maybe account${Object.keys(last.maybeMapping).length === 1 ? "" : "s"} mapped`,
+  ].filter(Boolean);
+
+  const choice = (active, onClick, title, desc) => (
+    <button type="button" onClick={onClick} style={{
+      flex: "1 1 200px", padding: "11px 14px", borderRadius: 10, cursor: "pointer", textAlign: "left", fontSize: 13,
+      border: `1px solid ${active ? "rgba(129,140,248,0.6)" : "rgba(255,255,255,0.1)"}`,
+      background: active ? "rgba(99,102,241,0.18)" : "rgba(255,255,255,0.03)",
+      color: active ? "#c7d2fe" : "rgba(255,255,255,0.55)",
+    }}>
+      <div style={{ fontWeight: 600 }}>{title}</div>
+      <div style={{ fontSize: 11, opacity: 0.75, marginTop: 2, lineHeight: 1.4 }}>{desc}</div>
+    </button>
+  );
+
+  return (
+    <form onSubmit={save}>
+      <p style={{ color: "rgba(255,255,255,0.5)", fontSize: 14, margin: "0 0 16px", lineHeight: 1.7 }}>
+        What the Import page fills in for you. Whatever is filled in can still be changed per import.
+      </p>
+      <Alert type={msg?.type} message={msg?.text} />
+
+      <label style={labelStyle}>Start each import with</label>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 18 }}>
+        {choice(useLast, () => setUseLast(true), "My last choices", "Remembered automatically after every import")}
+        {choice(!useLast, () => setUseLast(false), "My defaults", "Always the settings below")}
+      </div>
+
+      <div style={{ opacity: useLast ? 0.55 : 1 }}>
+        <Field label="Default account for bank statements (ABN AMRO)">
+          <select className="glass-input" style={sel} value={abnAccountId} onChange={(e) => setAbnAccountId(e.target.value)}>
+            <option value="">The first account</option>
+            {accounts.filter((a) => a.type !== "INVESTMENT").map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select>
+        </Field>
+        <div style={{ fontSize: 12, color: "rgba(255,255,255,0.35)", margin: "-8px 0 16px" }}>
+          A statement whose IBAN belongs to one of your accounts always goes to that account.
+        </div>
+      </div>
+
+      <label style={labelStyle}>Transfers between your own accounts</label>
+      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.4)", margin: "0 0 8px", lineHeight: 1.6 }}>
+        Moving money between two of your own accounts appears twice in bank data; linking the two
+        sides keeps it out of your income and expense totals.
+        {useLast && " Used when your last import has no choice yet."}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 18 }}>
+        {TRANSFER_OPTIONS.map((m) => (
+          <div key={m.id} style={{ flex: "1 1 140px", display: "flex" }}>{choice(transfer === m.id, () => setTransfer(m.id), m.label, m.desc)}</div>
+        ))}
+      </div>
+
+      <div style={{ padding: "12px 14px", borderRadius: 10, fontSize: 13, lineHeight: 1.6, background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)", marginBottom: 18, color: "rgba(255,255,255,0.6)" }}>
+        <strong style={{ color: "rgba(255,255,255,0.75)" }}>Last import:</strong>{" "}
+        {lastBits.length ? lastBits.join(" · ") : "nothing remembered yet"}
+        {lastBits.length > 0 && (
+          <button type="button" onClick={forgetLast} style={{ marginLeft: 10, background: "none", border: "none", color: "#a5b4fc", cursor: "pointer", fontSize: 13, padding: 0 }}>Forget</button>
+        )}
+      </div>
+
+      <button type="submit" className="glass-btn glass-btn-primary" style={{ padding: "9px 20px" }} disabled={busy}>{busy ? "Saving…" : "Save"}</button>
+    </form>
+  );
+}
 
 // ── Version / update check ────────────────────────────────────
 
@@ -1666,6 +1745,13 @@ export default function Settings() {
             <ServerConfig />
             <SectionTitle>Diagnostics access</SectionTitle>
             <DiagnosticsAccess />
+          </>
+        )}
+
+        {isAdmin && activeTab === "import" && (
+          <>
+            <SectionTitle>Import defaults</SectionTitle>
+            <ImportDefaults />
           </>
         )}
 

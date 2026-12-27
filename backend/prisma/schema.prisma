@@ -261,6 +261,9 @@ model Settings {
   aiVisionModel      String?
   // Language hint for transaction labelling; empty = treat as multilingual
   aiLanguage         String?
+  // Import wizard: last choices (remembered automatically) and the user's own
+  // defaults, as JSON { useLast, last: {...}, defaults: {...} }
+  importPrefs        String?
   // Which model API: "ollama" (aiUrl) or "openai" (any OpenAI-compatible API at
   // aiOpenaiUrl, authenticated with aiApiKey). aiModel/aiVisionModel name models
   // of whichever provider is active.

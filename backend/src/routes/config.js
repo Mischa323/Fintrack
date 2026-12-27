@@ -14,6 +14,62 @@ async function getSettings() {
   });
 }
 
+// ── Import wizard preferences ───────────────────────────────────────────────
+// { useLast, last, defaults }. `last` is written after every import so the next
+// one starts from the same choices; `defaults` are the user's own, used instead
+// when useLast is false. The default transfer handling stays transferDetection.
+const TRANSFER_MODES = ["off", "auto", "confirm"];
+
+function parseImportPrefs(raw) {
+  let p = {};
+  try { p = JSON.parse(raw || "{}") || {}; } catch {}
+  return {
+    useLast: p.useLast !== false,
+    last: p.last && typeof p.last === "object" ? p.last : {},
+    defaults: p.defaults && typeof p.defaults === "object" ? p.defaults : {},
+  };
+}
+
+// Keep only known fields with sane values; anything else is dropped.
+function cleanPrefSection(input) {
+  const out = {};
+  if (!input || typeof input !== "object") return out;
+  if ("abnAccountId" in input) out.abnAccountId = typeof input.abnAccountId === "string" && input.abnAccountId ? input.abnAccountId : null;
+  if ("transferMode" in input) out.transferMode = TRANSFER_MODES.includes(input.transferMode) ? input.transferMode : null;
+  if ("maybeMapping" in input) {
+    const map = {};
+    if (input.maybeMapping && typeof input.maybeMapping === "object") {
+      for (const [k, v] of Object.entries(input.maybeMapping).slice(0, 300)) {
+        if (typeof k === "string" && k.length <= 200 && typeof v === "string" && v) map[k] = v;
+      }
+    }
+    out.maybeMapping = map;
+  }
+  return out;
+}
+
+// PATCH /config/import-prefs — merge { useLast?, last?, defaults? }. A section
+// given as null is reset; a field given as null is cleared.
+router.patch("/import-prefs", async (req, res) => {
+  const s = await getSettings();
+  const prefs = parseImportPrefs(s.importPrefs);
+  const { useLast, last, defaults } = req.body || {};
+  if (typeof useLast === "boolean") prefs.useLast = useLast;
+  for (const [key, value] of [["last", last], ["defaults", defaults]]) {
+    if (value === null) prefs[key] = {};
+    else if (value !== undefined) {
+      prefs[key] = { ...prefs[key], ...cleanPrefSection(value) };
+      // A merged-in Maybe mapping adds to what was remembered for other files
+      if (value.maybeMapping && prefs[key].maybeMapping) {
+        prefs[key].maybeMapping = { ...(parseImportPrefs(s.importPrefs)[key].maybeMapping || {}), ...prefs[key].maybeMapping };
+      }
+    }
+  }
+  await prisma.settings.update({ where: { id: "singleton" }, data: { importPrefs: JSON.stringify(prefs) } });
+  res.json(prefs);
+});
+
+
 // GET /config
 router.get("/", async (req, res) => {
   const s = await getSettings();
@@ -23,6 +79,7 @@ router.get("/", async (req, res) => {
     appPort: s.appPort ?? parseInt(process.env.PORT) ?? 3001,
     hasCustomJwtSecret: !!s.jwtSecret,
     transferDetection: s.transferDetection || "confirm",
+    importPrefs: parseImportPrefs(s.importPrefs),
     loginBlockEnabled: s.loginBlockEnabled !== false,
     loginMaxAttempts: s.loginMaxAttempts ?? 5,
     loginBlockMinutes: s.loginBlockMinutes ?? 15,
