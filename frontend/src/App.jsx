@@ -12,6 +12,7 @@ import Recurring from "./pages/Recurring";
 import Import from "./pages/Import";
 import Receipts from "./pages/Receipts";
 import ScanStatus from "./pages/ScanStatus";
+import Assistant from "./pages/Assistant";
 import Goals from "./pages/Goals";
 import Loans from "./pages/Loans";
 import Settings from "./pages/Settings";
@@ -41,6 +42,7 @@ export default function App() {
             <Route path="recurring" element={<Recurring />} />
             <Route path="receipts" element={<Receipts />} />
             <Route path="scans" element={<ScanStatus />} />
+            <Route path="assistant" element={<Assistant />} />
             <Route path="import" element={<Import />} />
             <Route path="settings" element={<Settings />} />
           </Route>

@@ -7,6 +7,7 @@ const NAV = [
   { to: "/dashboard", icon: "◈", label: "Dashboard" },
   { to: "/accounts", icon: "🏦", label: "Accounts" },
   { to: "/transactions", icon: "↕", label: "Transactions" },
+  { to: "/assistant", icon: "✨", label: "Assistant" },
   { to: "/goals", icon: "◎", label: "Goals" },
   { to: "/loans", icon: "🤝", label: "Money Lent" },
   { to: "/categories", icon: "⊞", label: "Categories" },
