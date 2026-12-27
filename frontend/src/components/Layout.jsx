@@ -11,6 +11,7 @@ const NAV = [
   { to: "/categories", icon: "⊞", label: "Categories" },
   { to: "/recurring", icon: "⟳", label: "Recurring" },
   { to: "/receipts", icon: "🧾", label: "Receipts" },
+  { to: "/scans", icon: "⏳", label: "Scan status" },
   { to: "/import", icon: "⇪", label: "Import" },
 ];
 

@@ -101,7 +101,9 @@ async function graphGet(accessToken, url) {
 }
 
 // List recent messages that have attachments, received on/after `since`.
-async function listCandidateMessages(accessToken, { since, folder = "inbox", top = 25 }) {
+// Follows Graph's paging so a busy inbox is not cut off at the first page;
+// `max` keeps a very long look-back bounded.
+async function listCandidateMessages(accessToken, { since, folder = "inbox", top = 50, max = 1000 }) {
   const sinceIso = new Date(since).toISOString();
   const params = new URLSearchParams({
     $filter: `hasAttachments eq true and receivedDateTime ge ${sinceIso}`,
@@ -109,35 +111,53 @@ async function listCandidateMessages(accessToken, { since, folder = "inbox", top
     $top: String(top),
     $select: "id,subject,from,receivedDateTime,hasAttachments",
   });
-  const json = await graphGet(accessToken, `/me/mailFolders/${encodeURIComponent(folder)}/messages?${params.toString()}`);
-  return json.value || [];
+  let url = `/me/mailFolders/${encodeURIComponent(folder)}/messages?${params.toString()}`;
+  const out = [];
+  while (url && out.length < max) {
+    const json = await graphGet(accessToken, url);
+    out.push(...(json.value || []));
+    url = json["@odata.nextLink"] || null;
+  }
+  return out.slice(0, max);
 }
 
-// Fetch a message's file attachments that look like invoices/receipts (PDF or a non-trivial image).
+// Decide whether an attachment looks like an invoice/receipt: a PDF, or an image
+// that is not a tiny inline logo or signature. Returns its normalised mime type,
+// or null to skip it.
+function documentMime(a) {
+  if (a["@odata.type"] && a["@odata.type"] !== "#microsoft.graph.fileAttachment") return null;
+  const mime = (a.contentType || "").toLowerCase().split(";")[0].trim();
+  const isPdf = mime === "application/pdf" || /\.pdf$/i.test(a.name || "");
+  const isImage = mime.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/i.test(a.name || "");
+  if (!isPdf && !isImage) return null;
+  if (a.isInline && !isPdf && (a.size || 0) < 20 * 1024) return null;
+  return isPdf ? "application/pdf" : (mime.startsWith("image/") ? mime : "image/png");
+}
+
+// A message's document attachments — names and sizes only, no content, so the
+// whole scan can be counted up front before anything is downloaded.
 async function listInvoiceAttachments(accessToken, messageId) {
   const json = await graphGet(
     accessToken,
-    `/me/messages/${encodeURIComponent(messageId)}/attachments?$select=id,name,contentType,size,isInline,contentBytes`
+    `/me/messages/${encodeURIComponent(messageId)}/attachments?$select=id,name,contentType,size,isInline`
   );
   const out = [];
   for (const a of json.value || []) {
-    if (a["@odata.type"] !== "#microsoft.graph.fileAttachment") continue;
-    if (!a.contentBytes) continue;
-    const mime = (a.contentType || "").toLowerCase().split(";")[0].trim();
-    const isPdf = mime === "application/pdf" || /\.pdf$/i.test(a.name || "");
-    const isImage = mime.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/i.test(a.name || "");
-    if (!isPdf && !isImage) continue;
-    // Skip tiny inline images (logos, signatures) that are not real documents.
-    if (a.isInline && !isPdf && (a.size || 0) < 20 * 1024) continue;
-    out.push({
-      id: a.id,
-      name: a.name || "attachment",
-      mimeType: isPdf ? "application/pdf" : (mime.startsWith("image/") ? mime : "image/png"),
-      size: a.size || 0,
-      buffer: Buffer.from(a.contentBytes, "base64"),
-    });
+    const mimeType = documentMime(a);
+    if (!mimeType) continue;
+    out.push({ id: a.id, name: a.name || "attachment", mimeType, size: a.size || 0 });
   }
   return out;
+}
+
+// Download one attachment's bytes.
+async function getAttachmentContent(accessToken, messageId, attachmentId) {
+  const a = await graphGet(
+    accessToken,
+    `/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`
+  );
+  if (!a.contentBytes) throw new Error("The attachment has no downloadable content");
+  return Buffer.from(a.contentBytes, "base64");
 }
 
 module.exports = {
@@ -149,4 +169,5 @@ module.exports = {
   getAccessToken,
   listCandidateMessages,
   listInvoiceAttachments,
+  getAttachmentContent,
 };
